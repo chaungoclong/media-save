@@ -41,8 +41,35 @@ const PARTIAL_FILE_EXTS = new Set(['.part', '.ytdl', '.temp']);
 
 const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const RATE_LIMIT_429_DELAY_MS = 3000;
+const RATE_LIMIT_429_DELAY_MS = 4000;
 const RATE_LIMIT_403_DELAY_MS = 1500;
+
+function readYouTubeCookieHeader(cookiesPath: string | null): string {
+  if (!cookiesPath) return '';
+  try {
+    if (!fs.existsSync(cookiesPath)) return '';
+    const raw = fs.readFileSync(cookiesPath, 'utf8');
+    const nowSec = Math.floor(Date.now() / 1000);
+    const pairs: string[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || (trimmed.startsWith('#') && !trimmed.startsWith('#HttpOnly_'))) continue;
+      const normalized = trimmed.startsWith('#HttpOnly_') ? trimmed.slice('#HttpOnly_'.length) : trimmed;
+      const parts = normalized.split('\t');
+      if (parts.length < 7) continue;
+      const domain = parts[0].toLowerCase();
+      if (!domain.includes('youtube.com') && !domain.includes('google.com')) continue;
+      const expires = Number.parseInt(parts[4], 10);
+      if (Number.isFinite(expires) && expires > 0 && expires <= nowSec) continue;
+      const name = parts[5].trim();
+      const value = parts[6].trim();
+      if (name && value) pairs.push(`${name}=${value}`);
+    }
+    return pairs.join('; ');
+  } catch {
+    return '';
+  }
+}
 
 function sanitizeFilenameBase(name: unknown): string {
   const cleaned =
@@ -712,6 +739,11 @@ export class DownloadQueue extends EventEmitter {
   private async _tryDirectSubtitleDownload(
     job: DownloadJob
   ): Promise<{ ok: true; filepath: string; bytes: number } | { ok: false; status: number }> {
+    if (this.settings.proxyUrl) {
+      this.appendLog(job, '[direct-sub] Proxy is configured, delegating subtitle download to yt-dlp');
+      return { ok: false, status: 0 };
+    }
+
     const lang =
       String(job.subtitles?.langs || 'vi')
         .split(',')
@@ -727,14 +759,29 @@ export class DownloadQueue extends EventEmitter {
     if (cached.vttUrl) candidates.push({ type: 'vtt', url: cached.vttUrl });
     if (cached.json3Url) candidates.push({ type: 'json3', url: cached.json3Url });
 
+    const headers: Record<string, string> = {
+      'User-Agent': BROWSER_USER_AGENT,
+      Referer: 'https://www.youtube.com/',
+      Origin: 'https://www.youtube.com',
+      'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7',
+    };
+    const cookieHeader = readYouTubeCookieHeader(this.getActiveCookiesPath());
+    if (cookieHeader) {
+      headers.Cookie = cookieHeader;
+    }
+
     let lastStatus = 0;
     for (const candidate of candidates) {
       try {
         const res = await fetch(candidate.url, {
-          headers: { 'User-Agent': BROWSER_USER_AGENT },
+          headers,
           signal: AbortSignal.timeout(15000),
         });
         lastStatus = res.status;
+        if (res.status === 429) {
+          this.appendLog(job, `[direct-sub] ${candidate.type} returned 429, stopping direct retries`);
+          return { ok: false, status: 429 };
+        }
         if (!res.ok) continue;
 
         let srt = '';
@@ -873,7 +920,7 @@ export class DownloadQueue extends EventEmitter {
       this.appendLog(
         job,
         job.mode === 'subtitle'
-          ? '[retry] Retrying subtitle with --sleep-subtitles 3 + IPv4'
+          ? '[retry] Retrying subtitle with --sleep-subtitles 4 + --rm-cache-dir + IPv4 + fallback client'
           : `[retry] Stage ${fallbackStage}: retrying with client (${clientLabel}) + --rm-cache-dir + IPv4`
       );
     }

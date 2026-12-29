@@ -584,9 +584,12 @@ export function buildDownloadArgs(
         .map((l) => l.trim())
         .filter(Boolean)[0] || 'vi';
 
-    args.push('--skip-download', '--sleep-subtitles', fallbackSubtitle ? '3' : '2');
+    args.push('--skip-download', '--sleep-subtitles', fallbackSubtitle ? '4' : '2');
     if (fallbackSubtitle) {
-      args.push('--force-ipv4');
+      args.push('--force-ipv4', '--rm-cache-dir');
+      if (isYouTubeUrl(job.url)) {
+        args.push('--extractor-args', 'youtube:player_client=tv_simply,web_safari');
+      }
     }
     if (job.subtitles?.isAuto) {
       args.push('--write-auto-subs');

@@ -217,12 +217,16 @@ test('buildDownloadArgs enables Node JS runtime, pacing, and 2-stage YouTube fal
     { url: 'https://youtu.be/abc123', mode: 'subtitle', subtitles: { enabled: true, langs: 'vi' } },
     { fallbackYouTubeClient: true, fallbackSubtitle: true }
   );
-  assert.ok(!subFbArgs.includes('--extractor-args'));
+  assert.deepEqual(
+    subFbArgs.slice(subFbArgs.indexOf('--extractor-args'), subFbArgs.indexOf('--extractor-args') + 2),
+    ['--extractor-args', 'youtube:player_client=tv_simply,web_safari']
+  );
   assert.deepEqual(
     subFbArgs.slice(subFbArgs.indexOf('--sleep-subtitles'), subFbArgs.indexOf('--sleep-subtitles') + 2),
-    ['--sleep-subtitles', '3']
+    ['--sleep-subtitles', '4']
   );
   assert.ok(subFbArgs.includes('--force-ipv4'));
+  assert.ok(subFbArgs.includes('--rm-cache-dir'));
 });
 
 test('vttToSrt and json3ToSrt convert captions cleanly into SRT format', () => {
@@ -485,6 +489,31 @@ test('buildDownloadArgs supports subtitle mode and parseProgressLine captures su
     subtitles: { enabled: true, langs: 'en', isAuto: true },
   });
   assert.ok(autoArgs.includes('--write-auto-subs'));
+
+  const fallbackSubArgs = buildDownloadArgs(
+    {
+      url: 'https://www.youtube.com/watch?v=abc123',
+      mode: 'subtitle',
+      subtitles: { enabled: true, langs: 'vi', isAuto: true },
+    },
+    { fallbackSubtitle: true }
+  );
+  assert.deepEqual(
+    fallbackSubArgs.slice(
+      fallbackSubArgs.indexOf('--sleep-subtitles'),
+      fallbackSubArgs.indexOf('--sleep-subtitles') + 2
+    ),
+    ['--sleep-subtitles', '4']
+  );
+  assert.ok(fallbackSubArgs.includes('--force-ipv4'));
+  assert.ok(fallbackSubArgs.includes('--rm-cache-dir'));
+  assert.deepEqual(
+    fallbackSubArgs.slice(
+      fallbackSubArgs.indexOf('--extractor-args'),
+      fallbackSubArgs.indexOf('--extractor-args') + 2
+    ),
+    ['--extractor-args', 'youtube:player_client=tv_simply,web_safari']
+  );
 
   const parsed = parseProgressLine('[info] Writing video subtitles to: /tmp/out/video.vi.vtt');
   assert.deepEqual(parsed, { type: 'subtitle_path', filepath: '/tmp/out/video.vi.vtt' });
