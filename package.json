@@ -2,20 +2,21 @@
   "name": "file-downloader",
   "version": "1.0.0",
   "type": "module",
+  "packageManager": "pnpm@10.6.5",
   "description": "Hybrid Cloudflare Workers + Docker Media Engine video & audio downloader powered by Hono, yt-dlp, and ffmpeg",
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "setup": "npm run build && node dist/scripts/ensure-binaries.js",
+    "setup": "pnpm build && node dist/scripts/ensure-binaries.js",
     "start": "node dist/src/server.js",
-    "dev": "npm run build && node dist/src/server.js",
+    "dev": "pnpm build && node dist/src/server.js",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "npm run build && node --test dist/test/*.test.js",
-    "test:coverage": "npm run build && node --test --experimental-test-coverage dist/test/*.test.js",
-    "check": "npm run typecheck && npm run lint && npm run format:check && npm test"
+    "test": "pnpm build && node --test dist/test/*.test.js",
+    "test:coverage": "pnpm build && node --test --experimental-test-coverage dist/test/*.test.js",
+    "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test"
   },
   "dependencies": {
     "@hono/node-server": "^1.14.0",
@@ -30,5 +31,10 @@
     "prettier": "^3.5.3",
     "typescript": "^5.8.2",
     "typescript-eslint": "^8.26.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "ffmpeg-static"
+    ]
   }
 }

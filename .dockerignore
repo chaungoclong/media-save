@@ -1,0 +1,16 @@
+node_modules
+dist
+bin
+data
+downloads
+coverage
+.git
+.github
+.idea
+.vscode
+.wrangler
+issues
+*.log
+*.tmp
+.env
+.env.*
