@@ -2,12 +2,34 @@ import { Hono } from 'hono';
 
 const INSPECT_KV_TTL_SECONDS = 600;
 
-function normalizeEngineBase(env) {
+export interface KVStoreBinding {
+  get(key: string, type?: 'text'): Promise<string | null>;
+  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
+}
+
+export interface AssetsBinding {
+  fetch(request: Request): Promise<Response>;
+}
+
+export interface WorkerEnv {
+  MEDIA_ENGINE_URL?: string;
+  MEDIA_ENGINE_TOKEN?: string;
+  INSPECT_CACHE?: KVStoreBinding;
+  ASSETS?: AssetsBinding;
+}
+
+interface WorkerExecutionContext {
+  waitUntil(promise: Promise<unknown>): void;
+  passThroughOnException(): void;
+  props: unknown;
+}
+
+function normalizeEngineBase(env: WorkerEnv | undefined): string {
   const raw = typeof env?.MEDIA_ENGINE_URL === 'string' ? env.MEDIA_ENGINE_URL.trim() : '';
   return raw ? raw.replace(/\/+$/, '') : '';
 }
 
-function buildUpstreamHeaders(reqHeaders, env) {
+function buildUpstreamHeaders(reqHeaders: Headers, env: WorkerEnv | undefined): Headers {
   const headers = new Headers();
   const contentType = reqHeaders.get('content-type');
   const accept = reqHeaders.get('accept');
@@ -24,8 +46,8 @@ function buildUpstreamHeaders(reqHeaders, env) {
   return headers;
 }
 
-export function createWorkerApp({ fetcher = fetch } = {}) {
-  const app = new Hono();
+export function createWorkerApp({ fetcher = fetch }: { fetcher?: typeof fetch } = {}) {
+  const app = new Hono<{ Bindings: WorkerEnv }>();
 
   app.get('/api/gateway-info', (c) => {
     const engineBase = normalizeEngineBase(c.env);
@@ -49,7 +71,7 @@ export function createWorkerApp({ fetcher = fetch } = {}) {
       );
     }
 
-    let body;
+    let body: { url?: unknown; bypassCache?: unknown };
     try {
       body = await c.req.json();
     } catch {
@@ -84,7 +106,7 @@ export function createWorkerApp({ fetcher = fetch } = {}) {
     const text = await upstreamRes.text();
     if (kv && url && upstreamRes.ok) {
       const cacheWrite = kv.put(cacheKey, text, { expirationTtl: INSPECT_KV_TTL_SECONDS });
-      let ctx = null;
+      let ctx: WorkerExecutionContext | null = null;
       try {
         ctx = c.executionCtx;
       } catch {
@@ -121,7 +143,7 @@ export function createWorkerApp({ fetcher = fetch } = {}) {
     const incomingUrl = new URL(c.req.url);
     const targetUrl = `${engineBase}${incomingUrl.pathname}${incomingUrl.search}`;
     const method = c.req.method;
-    const init = {
+    const init: RequestInit = {
       method,
       headers: buildUpstreamHeaders(c.req.raw.headers, c.env),
     };
@@ -134,7 +156,6 @@ export function createWorkerApp({ fetcher = fetch } = {}) {
     const responseHeaders = new Headers(upstreamRes.headers);
     responseHeaders.set('X-Gateway', 'cloudflare-worker');
 
-    // Stream response directly (supports SSE /api/events and binary /api/downloads/:id/file)
     return new Response(upstreamRes.body, {
       status: upstreamRes.status,
       statusText: upstreamRes.statusText,
@@ -155,5 +176,6 @@ export function createWorkerApp({ fetcher = fetch } = {}) {
 const workerApp = createWorkerApp();
 
 export default {
-  fetch: (request, env, ctx) => workerApp.fetch(request, env, ctx),
+  fetch: (request: Request, env: WorkerEnv, ctx: WorkerExecutionContext) =>
+    workerApp.fetch(request, env, ctx),
 };

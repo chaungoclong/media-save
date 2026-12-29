@@ -6,26 +6,46 @@ import ffmpegStatic from 'ffmpeg-static';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const ROOT_DIR = path.resolve(__dirname, '..');
+
+export function findProjectRoot(startDir: string): string {
+  let dir = path.resolve(startDir);
+  while (true) {
+    if (fs.existsSync(path.join(dir, 'package.json'))) {
+      return dir;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return path.resolve(startDir);
+    dir = parent;
+  }
+}
+
+const ROOT_DIR = findProjectRoot(__dirname);
 const BIN_DIR = path.join(ROOT_DIR, 'bin');
 
-function getYtDlpAssetName() {
+export interface BinaryPaths {
+  ytDlpPath: string | null;
+  ffmpegPath: string | null;
+  hasYtDlp: boolean;
+  hasFfmpeg: boolean;
+}
+
+function getYtDlpAssetName(): string {
   const { platform, arch } = process;
   if (platform === 'win32') return 'yt-dlp.exe';
   if (platform === 'darwin') return 'yt-dlp_macos';
   if (platform === 'linux') {
-    if (arch === 'arm64' || arch === 'aarch64') return 'yt-dlp_linux_aarch64';
+    if (arch === 'arm64') return 'yt-dlp_linux_aarch64';
     return 'yt-dlp_linux';
   }
   return 'yt-dlp';
 }
 
-function getLocalYtDlpPath() {
+function getLocalYtDlpPath(): string {
   const filename = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
   return path.join(BIN_DIR, filename);
 }
 
-function findInPath(cmd) {
+function findInPath(cmd: string): string | null {
   try {
     const checker = process.platform === 'win32' ? 'where' : 'which';
     const out = execFileSync(checker, [cmd], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
@@ -39,11 +59,11 @@ function findInPath(cmd) {
   }
 }
 
-export function getBinaryPaths() {
+export function getBinaryPaths(): BinaryPaths {
   const localYtDlp = getLocalYtDlpPath();
   const ytDlpPath = fs.existsSync(localYtDlp) ? localYtDlp : findInPath('yt-dlp');
 
-  let ffmpegPath = null;
+  let ffmpegPath: string | null = null;
   if (ffmpegStatic && typeof ffmpegStatic === 'string' && fs.existsSync(ffmpegStatic)) {
     ffmpegPath = ffmpegStatic;
   } else {
@@ -58,7 +78,7 @@ export function getBinaryPaths() {
   };
 }
 
-function getBinaryVersion(binPath, flag = '--version') {
+function getBinaryVersion(binPath: string | null, flag = '--version'): string | null {
   if (!binPath) return null;
   try {
     const out = execFileSync(binPath, [flag], {
@@ -77,9 +97,9 @@ function getBinaryVersion(binPath, flag = '--version') {
   }
 }
 
-export async function ensureYtDlp({ force = false } = {}) {
+export async function ensureYtDlp({ force = false }: { force?: boolean } = {}): Promise<string> {
   const current = getBinaryPaths();
-  if (current.hasYtDlp && !force) {
+  if (current.hasYtDlp && current.ytDlpPath && !force) {
     return current.ytDlpPath;
   }
 
@@ -107,7 +127,7 @@ export async function ensureYtDlp({ force = false } = {}) {
   return targetPath;
 }
 
-async function main() {
+async function main(): Promise<void> {
   const force = process.argv.includes('--force');
   await ensureYtDlp({ force });
 
@@ -121,8 +141,9 @@ async function main() {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
-  main().catch((err) => {
-    console.error('Setup failed:', err.message);
+  main().catch((err: unknown) => {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('Setup failed:', message);
     process.exit(1);
   });
 }

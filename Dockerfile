@@ -1,3 +1,16 @@
+FROM node:22-slim AS builder
+
+WORKDIR /app
+
+COPY package.json package-lock.json tsconfig.json ./
+RUN npm ci
+
+COPY src/ ./src/
+COPY scripts/ ./scripts/
+COPY worker/ ./worker/
+COPY test/ ./test/
+RUN npm run build
+
 FROM node:22-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -18,8 +31,7 @@ RUN ARCH="$(dpkg --print-architecture)" \
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
-COPY scripts/ ./scripts/
-COPY src/ ./src/
+COPY --from=builder /app/dist ./dist
 COPY public/ ./public/
 
 RUN mkdir -p /app/downloads /app/data
@@ -29,4 +41,4 @@ ENV PORT=3456
 
 EXPOSE 3456
 
-CMD ["node", "src/server.mjs"]
+CMD ["node", "dist/src/server.js"]

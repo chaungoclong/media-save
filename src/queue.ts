@@ -1,10 +1,18 @@
 import { EventEmitter } from 'node:events';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { getBinaryPaths } from '../scripts/ensure-binaries.mjs';
+import { getBinaryPaths } from '../scripts/ensure-binaries.js';
+import type {
+  CleanupStats,
+  DownloadJob,
+  DownloadJobInput,
+  JobStatus,
+  PublicJob,
+  QueueSettings,
+} from './types.js';
 import {
   DEFAULT_FILENAME_TEMPLATE,
   YOUTUBE_FALLBACK_CLIENTS,
@@ -22,20 +30,26 @@ import {
   parseProgressLine,
   sanitizeTemplate,
   vttToSrt,
-} from './ytdlp.mjs';
+  type Json3Subtitle,
+} from './ytdlp.js';
+
+const FINISHED_STATUSES = new Set<JobStatus>(['completed', 'error', 'cancelled']);
+const PROGRESS_THROTTLE_MS = 250;
+const MAX_JOB_LOGS = 80;
+const COMPANION_SUB_EXTS = new Set(['.srt', '.vtt', '.ass']);
+const PARTIAL_FILE_EXTS = new Set(['.part', '.ytdl', '.temp']);
 
 const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const RATE_LIMIT_429_DELAY_MS = 3000;
 const RATE_LIMIT_403_DELAY_MS = 1500;
 
-function sanitizeFilenameBase(name) {
+function sanitizeFilenameBase(name: unknown): string {
   const cleaned =
     String(name || 'subtitle')
       .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
       .replace(/\s+/g, ' ')
       .trim() || 'subtitle';
-  // Truncate safely by UTF-8 byte length (<= 120 bytes) without splitting multi-byte chars
   let out = '';
   let bytes = 0;
   for (const ch of cleaned) {
@@ -47,25 +61,22 @@ function sanitizeFilenameBase(name) {
   return out.trim() || 'subtitle';
 }
 
-const FINISHED_STATUSES = new Set(['completed', 'error', 'cancelled']);
-const PROGRESS_THROTTLE_MS = 250;
-const MAX_JOB_LOGS = 80;
-const COMPANION_SUB_EXTS = new Set(['.srt', '.vtt', '.ass']);
-const PARTIAL_FILE_EXTS = new Set(['.part', '.ytdl', '.temp']);
-
-function clampInt(value, fallback, min, max) {
-  const num = Number.parseInt(value, 10);
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  const num = Number.parseInt(String(value), 10);
   if (!Number.isFinite(num)) return fallback;
   return Math.min(max, Math.max(min, num));
 }
 
-function clampFloat(value, fallback, min, max) {
-  const num = Number.parseFloat(value);
+function clampFloat(value: unknown, fallback: number, min: number, max: number): number {
+  const num = Number.parseFloat(String(value));
   if (!Number.isFinite(num)) return fallback;
   return Math.min(max, Math.max(min, num));
 }
 
-export function isPathInsideDir(filePath, dirPath) {
+export function isPathInsideDir(
+  filePath: string | null | undefined,
+  dirPath: string | null | undefined
+): boolean {
   if (!filePath || !dirPath) return false;
   const resolvedFile = path.resolve(filePath);
   const resolvedDir = path.resolve(dirPath);
@@ -73,7 +84,40 @@ export function isPathInsideDir(filePath, dirPath) {
   return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
+export interface DownloadQueueOptions {
+  stateFile?: string;
+  defaultOutputDir?: string;
+  maxConcurrent?: number | string;
+  concurrentFragments?: number | string;
+  proxyUrl?: string;
+  cookiesFile?: string;
+  filenameTemplate?: string;
+  fileTtlMinutes?: number | string;
+  postDownloadTtlMinutes?: number | string;
+  maxStorageMb?: number | string;
+  cleanupIntervalSeconds?: number | string;
+  maxHistoryJobs?: number | string;
+  startCleanupTimer?: boolean;
+}
+
+export interface CachedFileHit {
+  filepath: string;
+  totalSize: string;
+  title: string;
+  thumbnail: string;
+}
+
 export class DownloadQueue extends EventEmitter {
+  private readonly stateFile: string;
+  private readonly cookiesFile: string;
+  private readonly settings: QueueSettings;
+  private jobs: DownloadJob[] = [];
+  private readonly processes = new Map<string, ChildProcess>();
+  private readonly pendingRetryTimers = new Map<string, NodeJS.Timeout>();
+  private readonly lastEmitAt = new Map<string, number>();
+  private saveTimer: NodeJS.Timeout | null = null;
+  private cleanupTimer: NodeJS.Timeout | null = null;
+
   constructor({
     stateFile = path.resolve('data/state.json'),
     defaultOutputDir = process.env.DEFAULT_OUTPUT_DIR
@@ -90,7 +134,7 @@ export class DownloadQueue extends EventEmitter {
     cleanupIntervalSeconds = process.env.CLEANUP_INTERVAL_SECONDS,
     maxHistoryJobs = process.env.MAX_HISTORY_JOBS,
     startCleanupTimer = true,
-  } = {}) {
+  }: DownloadQueueOptions = {}) {
     super();
     this.stateFile = stateFile;
     this.cookiesFile = cookiesFile ? path.resolve(cookiesFile) : '';
@@ -113,12 +157,6 @@ export class DownloadQueue extends EventEmitter {
       this.settings.maxStorageMb = Math.max(50, this.settings.maxStorageMb);
     }
 
-    this.jobs = [];
-    this.processes = new Map();
-    this.pendingRetryTimers = new Map();
-    this.lastEmitAt = new Map();
-    this.saveTimer = null;
-    this.cleanupTimer = null;
     this._loadState();
 
     if (startCleanupTimer) {
@@ -132,18 +170,18 @@ export class DownloadQueue extends EventEmitter {
     }
   }
 
-  stopCleanupTimer() {
+  stopCleanupTimer(): void {
     if (this.cleanupTimer) {
       clearInterval(this.cleanupTimer);
       this.cleanupTimer = null;
     }
   }
 
-  _loadState() {
+  private _loadState(): void {
     try {
       if (!fs.existsSync(this.stateFile)) return;
       const raw = fs.readFileSync(this.stateFile, 'utf8');
-      const data = JSON.parse(raw);
+      const data = JSON.parse(raw) as { jobs?: DownloadJob[] };
 
       if (Array.isArray(data?.jobs)) {
         const nowIso = new Date().toISOString();
@@ -153,7 +191,7 @@ export class DownloadQueue extends EventEmitter {
             return {
               ...job,
               logs,
-              status: 'cancelled',
+              status: 'cancelled' as const,
               stage: 'Đã hủy khi khởi động lại',
               completedAt: job.completedAt || nowIso,
               updatedAt: nowIso,
@@ -163,11 +201,12 @@ export class DownloadQueue extends EventEmitter {
         });
       }
     } catch (err) {
-      console.warn('Could not load persisted state:', err.message);
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn('Could not load persisted state:', msg);
     }
   }
 
-  _scheduleSave() {
+  private _scheduleSave(): void {
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => {
       this._saveNow();
@@ -177,7 +216,7 @@ export class DownloadQueue extends EventEmitter {
     }
   }
 
-  _saveNow() {
+  private _saveNow(): void {
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
@@ -190,11 +229,12 @@ export class DownloadQueue extends EventEmitter {
       fs.writeFileSync(tmp, payload, 'utf8');
       fs.renameSync(tmp, this.stateFile);
     } catch (err) {
-      console.error('Failed to save state:', err.message);
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('Failed to save state:', msg);
     }
   }
 
-  getState({ sessionId } = {}) {
+  getState({ sessionId }: { sessionId?: string } = {}): { jobs: PublicJob[] } {
     const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
     const visibleJobs = sid
       ? this.jobs.filter((j) => j.sessionId === sid).map((j) => this._serializeJob(j))
@@ -204,18 +244,18 @@ export class DownloadQueue extends EventEmitter {
     };
   }
 
-  getServerSettings() {
+  getServerSettings(): QueueSettings & { cookiesEnabled: boolean } {
     return {
       ...this.settings,
       cookiesEnabled: Boolean(this.getActiveCookiesPath()),
     };
   }
 
-  getJob(id) {
+  getJob(id: string): DownloadJob | null {
     return this.jobs.find((j) => j.id === id) || null;
   }
 
-  findCachedFile(cacheKey) {
+  findCachedFile(cacheKey: string): CachedFileHit | null {
     if (!cacheKey) return null;
     const hit = this.jobs.find(
       (j) =>
@@ -225,7 +265,7 @@ export class DownloadQueue extends EventEmitter {
         isPathInsideDir(j.filepath, this.settings.outputDir) &&
         fs.existsSync(j.filepath)
     );
-    if (!hit) return null;
+    if (!hit || !hit.filepath) return null;
     return {
       filepath: hit.filepath,
       totalSize: hit.totalSize || '',
@@ -234,7 +274,7 @@ export class DownloadQueue extends EventEmitter {
     };
   }
 
-  _serializeJob(job) {
+  private _serializeJob(job: DownloadJob): PublicJob {
     return {
       id: job.id,
       sessionId: job.sessionId || '',
@@ -266,14 +306,14 @@ export class DownloadQueue extends EventEmitter {
     };
   }
 
-  getActiveCookiesPath() {
+  getActiveCookiesPath(): string | null {
     if (this.cookiesFile && fs.existsSync(this.cookiesFile)) {
       return this.cookiesFile;
     }
     return null;
   }
 
-  _safeUnlink(filePath) {
+  private _safeUnlink(filePath: string): { deleted: boolean; bytes: number } {
     if (!isPathInsideDir(filePath, this.settings.outputDir)) {
       return { deleted: false, bytes: 0 };
     }
@@ -287,7 +327,10 @@ export class DownloadQueue extends EventEmitter {
     }
   }
 
-  deleteJobFiles(job, { remainingJobs } = {}) {
+  deleteJobFiles(
+    job: DownloadJob | null | undefined,
+    { remainingJobs }: { remainingJobs?: DownloadJob[] } = {}
+  ): { deletedFiles: number; freedBytes: number } {
     let deletedFiles = 0;
     let freedBytes = 0;
     if (!job?.filepath || !isPathInsideDir(job.filepath, this.settings.outputDir)) {
@@ -309,7 +352,6 @@ export class DownloadQueue extends EventEmitter {
       freedBytes += mainRes.bytes;
     }
 
-    // Companion subtitle files only when removing a video job
     if (job.mode === 'video') {
       const dir = path.dirname(job.filepath);
       const baseName = path.basename(job.filepath, path.extname(job.filepath));
@@ -340,7 +382,7 @@ export class DownloadQueue extends EventEmitter {
     return { deletedFiles, freedBytes };
   }
 
-  markDownloaded(id) {
+  markDownloaded(id: string): PublicJob | null {
     const job = this.getJob(id);
     if (!job) return null;
     if (!job.downloadedAt) {
@@ -349,7 +391,7 @@ export class DownloadQueue extends EventEmitter {
     return this._serializeJob(job);
   }
 
-  runCleanup({ now = Date.now() } = {}) {
+  runCleanup({ now = Date.now() }: { now?: number } = {}): CleanupStats {
     const fileTtlMs = this.settings.fileTtlMinutes * 60 * 1000;
     const postDownloadTtlMs = this.settings.postDownloadTtlMinutes * 60 * 1000;
     const maxStorageBytes = this.settings.maxStorageMb * 1024 * 1024;
@@ -358,9 +400,9 @@ export class DownloadQueue extends EventEmitter {
     let removedJobs = 0;
     let deletedFiles = 0;
     let freedBytes = 0;
-    const removedMeta = [];
+    const removedMeta: Array<{ id: string; sessionId: string }> = [];
 
-    const evictJob = (job, poolAfterRemoval) => {
+    const evictJob = (job: DownloadJob, poolAfterRemoval: DownloadJob[]): void => {
       const res = this.deleteJobFiles(job, { remainingJobs: poolAfterRemoval });
       deletedFiles += res.deletedFiles;
       freedBytes += res.freedBytes;
@@ -369,14 +411,14 @@ export class DownloadQueue extends EventEmitter {
       removedJobs += 1;
     };
 
-    const getTimestamp = (job) => {
+    const getTimestamp = (job: DownloadJob): number => {
       const parsed = Date.parse(job.completedAt || job.updatedAt || job.createdAt || '');
       return Number.isFinite(parsed) ? parsed : 0;
     };
 
     // Step 1: TTL expiry
-    const toExpire = [];
-    const keptAfterTtl = [];
+    const toExpire: DownloadJob[] = [];
+    const keptAfterTtl: DownloadJob[] = [];
     for (const job of this.jobs) {
       if (!FINISHED_STATUSES.has(job.status)) {
         keptAfterTtl.push(job);
@@ -409,9 +451,16 @@ export class DownloadQueue extends EventEmitter {
       }
     }
 
-    // Step 3: Disk quota LRU (deduplicate by filepath so shared cached files are counted once)
-    const fileSizeByPath = new Map();
-    const quotaCandidates = [];
+    // Step 3: Disk quota LRU (deduplicated by filepath)
+    const fileSizeByPath = new Map<string, number>();
+    const quotaCandidates: Array<{
+      job: DownloadJob;
+      resolved: string;
+      size: number;
+      priority: number;
+      ts: number;
+    }> = [];
+
     for (const job of this.jobs) {
       if (!FINISHED_STATUSES.has(job.status) || !job.filepath) continue;
       if (!isPathInsideDir(job.filepath, this.settings.outputDir)) continue;
@@ -456,7 +505,7 @@ export class DownloadQueue extends EventEmitter {
     }
 
     // Step 4: Sweep orphan files and stale .part / .ytdl / .temp files
-    const referencedFiles = new Set();
+    const referencedFiles = new Set<string>();
     const activeHasJobs = this.jobs.some((j) => !FINISHED_STATUSES.has(j.status));
     for (const job of this.jobs) {
       if (job.filepath && isPathInsideDir(job.filepath, this.settings.outputDir)) {
@@ -470,7 +519,7 @@ export class DownloadQueue extends EventEmitter {
           const fullPath = path.resolve(this.settings.outputDir, entry);
           if (referencedFiles.has(fullPath)) continue;
 
-          let stat;
+          let stat: fs.Stats;
           try {
             stat = fs.statSync(fullPath);
           } catch {
@@ -511,7 +560,7 @@ export class DownloadQueue extends EventEmitter {
     return { removedJobs, deletedFiles, freedBytes };
   }
 
-  appendLog(job, line) {
+  appendLog(job: DownloadJob, line: string): void {
     if (typeof line !== 'string') return;
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -522,7 +571,7 @@ export class DownloadQueue extends EventEmitter {
     }
   }
 
-  enqueue(input, { autoStart = true } = {}) {
+  enqueue(input: DownloadJobInput, { autoStart = true }: { autoStart?: boolean } = {}): PublicJob {
     if (!input || !isValidHttpUrl(input.url)) {
       throw new Error('Đường dẫn không hợp lệ. Vui lòng dán link bắt đầu bằng http:// hoặc https://');
     }
@@ -533,7 +582,8 @@ export class DownloadQueue extends EventEmitter {
       normalizeTimeRange(clipStart, clipEnd);
     }
 
-    const mode = ['video', 'audio', 'subtitle'].includes(input.mode) ? input.mode : 'video';
+    const mode: 'video' | 'audio' | 'subtitle' =
+      input.mode === 'audio' || input.mode === 'subtitle' ? input.mode : 'video';
     const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
     const now = new Date().toISOString();
 
@@ -570,7 +620,7 @@ export class DownloadQueue extends EventEmitter {
     const cacheKey = buildCacheKey(jobSpec);
     const cached = this.findCachedFile(cacheKey);
 
-    const job = {
+    const job: DownloadJob = {
       id: crypto.randomUUID(),
       sessionId,
       cacheKey,
@@ -614,11 +664,11 @@ export class DownloadQueue extends EventEmitter {
     return serialized;
   }
 
-  enqueueBatch(items, { autoStart = true } = {}) {
+  enqueueBatch(items: DownloadJobInput[], { autoStart = true }: { autoStart?: boolean } = {}): PublicJob[] {
     if (!Array.isArray(items) || items.length === 0) {
       throw new Error('Vui lòng nhập ít nhất 1 đường dẫn.');
     }
-    const added = [];
+    const added: PublicJob[] = [];
     for (const item of items) {
       added.push(this.enqueue(item, { autoStart: false }));
     }
@@ -628,7 +678,7 @@ export class DownloadQueue extends EventEmitter {
     return added;
   }
 
-  _updateJob(job, patch, { throttle = false } = {}) {
+  private _updateJob(job: DownloadJob, patch: Partial<DownloadJob>, { throttle = false } = {}): void {
     Object.assign(job, patch, { updatedAt: new Date().toISOString() });
     this._scheduleSave();
 
@@ -643,7 +693,7 @@ export class DownloadQueue extends EventEmitter {
     this.emit('job:updated', this._serializeJob(job));
   }
 
-  _processNext() {
+  private _processNext(): void {
     while (this.processes.size < this.settings.maxConcurrent) {
       const next = [...this.jobs].reverse().find((j) => j.status === 'queued');
       if (!next) break;
@@ -651,7 +701,7 @@ export class DownloadQueue extends EventEmitter {
     }
   }
 
-  _clearRetryTimer(id) {
+  private _clearRetryTimer(id: string): void {
     const timer = this.pendingRetryTimers.get(id);
     if (timer) {
       clearTimeout(timer);
@@ -659,7 +709,9 @@ export class DownloadQueue extends EventEmitter {
     }
   }
 
-  async _tryDirectSubtitleDownload(job) {
+  private async _tryDirectSubtitleDownload(
+    job: DownloadJob
+  ): Promise<{ ok: true; filepath: string; bytes: number } | { ok: false; status: number }> {
     const lang =
       String(job.subtitles?.langs || 'vi')
         .split(',')
@@ -671,7 +723,7 @@ export class DownloadQueue extends EventEmitter {
       return { ok: false, status: 0 };
     }
 
-    const candidates = [];
+    const candidates: Array<{ type: 'vtt' | 'json3'; url: string }> = [];
     if (cached.vttUrl) candidates.push({ type: 'vtt', url: cached.vttUrl });
     if (cached.json3Url) candidates.push({ type: 'json3', url: cached.json3Url });
 
@@ -689,7 +741,7 @@ export class DownloadQueue extends EventEmitter {
         if (candidate.type === 'vtt') {
           srt = vttToSrt(await res.text());
         } else {
-          srt = json3ToSrt(await res.json());
+          srt = json3ToSrt((await res.json()) as Json3Subtitle);
         }
         if (!srt.trim()) continue;
 
@@ -702,14 +754,15 @@ export class DownloadQueue extends EventEmitter {
         this.appendLog(job, `[direct-sub] Downloaded ${candidate.type} subtitle directly -> ${filepath}`);
         return { ok: true, filepath, bytes: Buffer.byteLength(srt, 'utf8') };
       } catch (err) {
-        this.appendLog(job, `[direct-sub] ${candidate.type} fetch failed: ${err.message}`);
+        const msg = err instanceof Error ? err.message : String(err);
+        this.appendLog(job, `[direct-sub] ${candidate.type} fetch failed: ${msg}`);
       }
     }
 
     return { ok: false, status: lastStatus };
   }
 
-  _startJob(job, { fallbackStage = 0, skipDirectSubtitle = false } = {}) {
+  private _startJob(job: DownloadJob, { fallbackStage = 0, skipDirectSubtitle = false } = {}): void {
     if (job.mode === 'subtitle' && fallbackStage === 0 && !skipDirectSubtitle) {
       this._updateJob(job, {
         status: 'downloading',
@@ -723,7 +776,7 @@ export class DownloadQueue extends EventEmitter {
         fromCache: false,
       });
 
-      this._tryDirectSubtitleDownload(job).then((res) => {
+      void this._tryDirectSubtitleDownload(job).then((res) => {
         if (job.status === 'cancelled') return;
         if (res.ok) {
           job.filepath = res.filepath;
@@ -786,7 +839,7 @@ export class DownloadQueue extends EventEmitter {
       return;
     }
 
-    let args;
+    let args: string[];
     try {
       args = buildDownloadArgs(
         {
@@ -806,7 +859,7 @@ export class DownloadQueue extends EventEmitter {
     } catch (err) {
       this._updateJob(job, {
         status: 'error',
-        error: formatFriendlyError(err.message),
+        error: formatFriendlyError(err instanceof Error ? err.message : String(err)),
         stage: 'Tải thất bại',
         completedAt: new Date().toISOString(),
       });
@@ -849,9 +902,9 @@ export class DownloadQueue extends EventEmitter {
     });
 
     this.processes.set(job.id, child);
-    const stderrLines = [];
+    const stderrLines: string[] = [];
 
-    const handleLine = (line, isStderr = false) => {
+    const handleLine = (line: string, isStderr = false): void => {
       const trimmed = line.trim();
       if (!trimmed) return;
 
@@ -863,7 +916,7 @@ export class DownloadQueue extends EventEmitter {
       if (!parsed) return;
 
       if (parsed.type === 'progress') {
-        const patch = {
+        const patch: Partial<DownloadJob> = {
           status: 'downloading',
           stage: 'Đang tải...',
         };
@@ -979,7 +1032,7 @@ export class DownloadQueue extends EventEmitter {
     });
   }
 
-  _killProcess(child) {
+  private _killProcess(child: ChildProcess): void {
     if (!child || child.killed) return;
     const isUnix = process.platform !== 'win32';
     try {
@@ -1006,7 +1059,7 @@ export class DownloadQueue extends EventEmitter {
     if (typeof timer.unref === 'function') timer.unref();
   }
 
-  cancel(id) {
+  cancel(id: string): PublicJob | null {
     const job = this.getJob(id);
     if (!job) return null;
 
@@ -1031,7 +1084,7 @@ export class DownloadQueue extends EventEmitter {
     return this._serializeJob(job);
   }
 
-  retry(id) {
+  retry(id: string): PublicJob | null {
     const job = this.getJob(id);
     if (!job) return null;
     if (job.status === 'downloading' || job.status === 'processing' || job.status === 'queued') {
@@ -1054,7 +1107,7 @@ export class DownloadQueue extends EventEmitter {
     return this._serializeJob(job);
   }
 
-  remove(id) {
+  remove(id: string): boolean {
     const index = this.jobs.findIndex((j) => j.id === id);
     if (index === -1) return false;
 

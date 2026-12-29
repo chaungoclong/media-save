@@ -20,9 +20,10 @@ import {
   parseProgressLine,
   sanitizeTemplate,
   vttToSrt,
-} from '../src/ytdlp.mjs';
-import { DownloadQueue } from '../src/queue.mjs';
-import { createWorkerApp } from '../worker/index.mjs';
+} from '../src/ytdlp.js';
+import type { MediaFormat } from '../src/types.js';
+import { DownloadQueue } from '../src/queue.js';
+import { createWorkerApp, type WorkerEnv } from '../worker/index.js';
 
 test('sanitizeTemplate strips leading slashes and traversal segments', () => {
   assert.equal(DEFAULT_FILENAME_TEMPLATE, '%(title).120B [%(id)s].%(ext)s');
@@ -78,7 +79,7 @@ test('formatFriendlyError translates technical yt-dlp errors into Vietnamese', (
 });
 
 test('InspectCache enforces TTL and max entries', async () => {
-  const cache = new InspectCache({ ttlMs: 40, maxEntries: 2 });
+  const cache = new InspectCache<{ v: number }>({ ttlMs: 40, maxEntries: 2 });
   cache.set('a', { v: 1 });
   cache.set('b', { v: 2 });
   assert.deepEqual(cache.get('a'), { v: 1 });
@@ -237,9 +238,8 @@ test('vttToSrt and json3ToSrt convert captions cleanly into SRT format', () => {
     'Dòng hai',
   ].join('\n');
 
-  const srtFromVtt = vttToSrt(vtt);
   assert.equal(
-    srtFromVtt,
+    vttToSrt(vtt),
     '1\n00:00:01,250 --> 00:00:04,500\nXin chào & bạn\n\n2\n01:02:03,000 --> 01:02:05,750\nDòng hai\n'
   );
 
@@ -325,6 +325,7 @@ test('DownloadQueue enforces server config, ignores user outputDir override, det
     concurrentFragments: 32,
     proxyUrl: 'http://127.0.0.1:8080',
     cookiesFile: cookiesPath,
+    startCleanupTimer: false,
   });
 
   const serverSettings = queue.getServerSettings();
@@ -333,7 +334,6 @@ test('DownloadQueue enforces server config, ignores user outputDir override, det
   assert.equal(serverSettings.proxyUrl, 'http://127.0.0.1:8080');
   assert.equal(serverSettings.cookiesEnabled, true);
 
-  // End-user cannot override outputDir or filenameTemplate
   const job = queue.enqueue(
     {
       url: 'https://www.youtube.com/watch?v=test123',
@@ -347,9 +347,10 @@ test('DownloadQueue enforces server config, ignores user outputDir override, det
   );
 
   const stored = queue.getJob(job.id);
+  assert.ok(stored);
   assert.equal(stored.outputDir, path.resolve(serverOut));
   assert.equal(stored.filenameTemplate, DEFAULT_FILENAME_TEMPLATE);
-  assert.equal(job.filepath, undefined); // not exposed to end-user
+  assert.equal('filepath' in job, false);
 
   for (let i = 1; i <= 100; i += 1) {
     queue.appendLog(stored, `log line ${i}`);
@@ -380,43 +381,39 @@ test('DownloadQueue cleanup deletes expired TTL files, companion subtitles, and 
   });
 
   const baseNow = Date.now();
-  // 1. Expired job (> 60m) with companion subtitle
   const j1 = queue.enqueue({ url: 'https://youtu.be/one', title: 'One' }, { autoStart: false });
   const j1File = path.join(outDir, 'one.mp4');
   const j1Sub = path.join(outDir, 'one.vi.srt');
   fs.writeFileSync(j1File, 'x'.repeat(100));
   fs.writeFileSync(j1Sub, 'subtitle');
-  Object.assign(queue.getJob(j1.id), {
+  Object.assign(queue.getJob(j1.id)!, {
     status: 'completed',
     filepath: j1File,
     completedAt: new Date(baseNow - 61 * 60 * 1000).toISOString(),
   });
 
-  // 2. Downloaded job older than postDownloadTtlMinutes (11m > 10m)
   const j2 = queue.enqueue({ url: 'https://youtu.be/two', title: 'Two' }, { autoStart: false });
   const j2File = path.join(outDir, 'two.mp4');
   fs.writeFileSync(j2File, 'y'.repeat(100));
-  Object.assign(queue.getJob(j2.id), {
+  Object.assign(queue.getJob(j2.id)!, {
     status: 'completed',
     filepath: j2File,
     completedAt: new Date(baseNow - 15 * 60 * 1000).toISOString(),
   });
   queue.markDownloaded(j2.id);
-  queue.getJob(j2.id).downloadedAt = new Date(baseNow - 11 * 60 * 1000).toISOString();
+  queue.getJob(j2.id)!.downloadedAt = new Date(baseNow - 11 * 60 * 1000).toISOString();
 
-  // 3. Fresh job (should be kept)
   const j3 = queue.enqueue({ url: 'https://youtu.be/three', title: 'Three' }, { autoStart: false });
   const j3File = path.join(outDir, 'three.mp4');
   fs.writeFileSync(j3File, 'z'.repeat(100));
-  Object.assign(queue.getJob(j3.id), {
+  Object.assign(queue.getJob(j3.id)!, {
     status: 'completed',
     filepath: j3File,
     completedAt: new Date(baseNow - 5 * 60 * 1000).toISOString(),
   });
 
-  // 4. Job pointing outside outputDir (must never be unlinked)
   const j4 = queue.enqueue({ url: 'https://youtu.be/four', title: 'Four' }, { autoStart: false });
-  Object.assign(queue.getJob(j4.id), {
+  Object.assign(queue.getJob(j4.id)!, {
     status: 'completed',
     filepath: outsideFile,
     completedAt: new Date(baseNow - 120 * 60 * 1000).toISOString(),
@@ -430,7 +427,6 @@ test('DownloadQueue cleanup deletes expired TTL files, companion subtitles, and 
   assert.equal(fs.existsSync(j3File), true);
   assert.equal(fs.existsSync(outsideFile), true);
 
-  // Removing a job deletes its file immediately
   assert.equal(queue.remove(j3.id), true);
   assert.equal(fs.existsSync(j3File), false);
 
@@ -496,16 +492,24 @@ test('buildDownloadArgs supports subtitle mode and parseProgressLine captures su
 });
 
 test('buildQuickOptions returns all available video resolutions from 8K down to 144p', () => {
-  const formats = [
-    { hasVideo: true, hasAudio: false, height: 4320, fps: 60, tbr: 20000, filesize: 500000 },
-    { hasVideo: true, hasAudio: false, height: 2160, fps: 60, tbr: 12000, filesize: 300000 },
-    { hasVideo: true, hasAudio: false, height: 1080, fps: 60, tbr: 4000, filesize: 100000 },
-    { hasVideo: true, hasAudio: true, height: 720, fps: 30, tbr: 1500, filesize: 50000 },
-    { hasVideo: true, hasAudio: false, height: 480, fps: 30, tbr: 800, filesize: 20000 },
-    { hasVideo: true, hasAudio: false, height: 360, fps: 30, tbr: 500, filesize: 15000 },
-    { hasVideo: true, hasAudio: false, height: 240, fps: 30, tbr: 300, filesize: 10000 },
-    { hasVideo: true, hasAudio: false, height: 144, fps: 30, tbr: 150, filesize: 5000 },
-    { hasVideo: false, hasAudio: true, tbr: 128, filesize: 8000 },
+  const baseFmt = {
+    formatId: 'f',
+    ext: 'mp4',
+    resolution: '',
+    vcodec: 'avc1',
+    acodec: 'none',
+    note: '',
+  };
+  const formats: MediaFormat[] = [
+    { ...baseFmt, hasVideo: true, hasAudio: false, height: 4320, fps: 60, tbr: 20000, filesize: 500000 },
+    { ...baseFmt, hasVideo: true, hasAudio: false, height: 2160, fps: 60, tbr: 12000, filesize: 300000 },
+    { ...baseFmt, hasVideo: true, hasAudio: false, height: 1080, fps: 60, tbr: 4000, filesize: 100000 },
+    { ...baseFmt, hasVideo: true, hasAudio: true, height: 720, fps: 30, tbr: 1500, filesize: 50000 },
+    { ...baseFmt, hasVideo: true, hasAudio: false, height: 480, fps: 30, tbr: 800, filesize: 20000 },
+    { ...baseFmt, hasVideo: true, hasAudio: false, height: 360, fps: 30, tbr: 500, filesize: 15000 },
+    { ...baseFmt, hasVideo: true, hasAudio: false, height: 240, fps: 30, tbr: 300, filesize: 10000 },
+    { ...baseFmt, hasVideo: true, hasAudio: false, height: 144, fps: 30, tbr: 150, filesize: 5000 },
+    { ...baseFmt, hasVideo: false, hasAudio: true, height: null, fps: null, tbr: 128, filesize: 8000 },
   ];
   const opts = buildQuickOptions(formats, [4320, 2160, 1080, 720, 480, 360, 240, 144]);
   const videoHeights = opts.filter((o) => o.mode === 'video').map((o) => o.quality);
@@ -526,7 +530,6 @@ test('DownloadQueue isolates sessions and serves cached files instantly with ref
     startCleanupTimer: false,
   });
 
-  // Session 1 completes a download
   const j1 = queue.enqueue(
     {
       sessionId: 'sess-1',
@@ -539,7 +542,7 @@ test('DownloadQueue isolates sessions and serves cached files instantly with ref
   );
   const sharedFile = path.join(outDir, 'cached.mp4');
   fs.writeFileSync(sharedFile, 'video-bytes');
-  Object.assign(queue.getJob(j1.id), {
+  Object.assign(queue.getJob(j1.id)!, {
     status: 'completed',
     progress: 100,
     filepath: sharedFile,
@@ -547,12 +550,10 @@ test('DownloadQueue isolates sessions and serves cached files instantly with ref
     completedAt: new Date().toISOString(),
   });
 
-  // New/reloaded session sees empty list
   assert.deepEqual(queue.getState({ sessionId: '' }).jobs, []);
   assert.deepEqual(queue.getState({ sessionId: 'sess-2' }).jobs, []);
   assert.equal(queue.getState({ sessionId: 'sess-1' }).jobs.length, 1);
 
-  // Session 2 requests the same link + quality -> instant cache hit!
   const j2 = queue.enqueue(
     {
       sessionId: 'sess-2',
@@ -564,19 +565,16 @@ test('DownloadQueue isolates sessions and serves cached files instantly with ref
     { autoStart: true }
   );
   assert.equal(j2.status, 'completed');
-  assert.equal(j2.fromCache, undefined);
+  assert.equal('fromCache' in j2, false);
   assert.equal(j2.progress, 100);
   assert.equal(j2.fileExists, true);
 
-  // Sessions stay isolated
   assert.equal(queue.getState({ sessionId: 'sess-1' }).jobs.length, 1);
   assert.equal(queue.getState({ sessionId: 'sess-2' }).jobs.length, 1);
 
-  // Removing session 1's job must NOT unlink the shared file still referenced by session 2
   assert.equal(queue.remove(j1.id), true);
   assert.equal(fs.existsSync(sharedFile), true);
 
-  // Removing the last reference deletes the file
   assert.equal(queue.remove(j2.id), true);
   assert.equal(fs.existsSync(sharedFile), false);
 
@@ -593,13 +591,12 @@ test('DownloadQueue cleanup enforces LRU disk quota and removes orphan/part file
     defaultOutputDir: outDir,
     fileTtlMinutes: 60,
     postDownloadTtlMinutes: 10,
-    maxStorageMb: 0.002, // ~2097 bytes budget
+    maxStorageMb: 0.002,
     startCleanupTimer: false,
   });
 
   const baseNow = Date.now();
 
-  // Three finished files of 1000 bytes each = 3000 bytes > ~2097 bytes
   const fA = path.join(outDir, 'a.mp4');
   const fB = path.join(outDir, 'b.mp4');
   const fC = path.join(outDir, 'c.mp4');
@@ -611,24 +608,23 @@ test('DownloadQueue cleanup enforces LRU disk quota and removes orphan/part file
   const jB = queue.enqueue({ url: 'https://youtu.be/b', title: 'B' }, { autoStart: false });
   const jC = queue.enqueue({ url: 'https://youtu.be/c', title: 'C' }, { autoStart: false });
 
-  Object.assign(queue.getJob(jA.id), {
+  Object.assign(queue.getJob(jA.id)!, {
     status: 'completed',
     filepath: fA,
     completedAt: new Date(baseNow - 2 * 60 * 1000).toISOString(),
-    downloadedAt: new Date(baseNow - 1 * 60 * 1000).toISOString(), // already downloaded -> evicted first!
+    downloadedAt: new Date(baseNow - 1 * 60 * 1000).toISOString(),
   });
-  Object.assign(queue.getJob(jB.id), {
+  Object.assign(queue.getJob(jB.id)!, {
     status: 'completed',
     filepath: fB,
     completedAt: new Date(baseNow - 20 * 60 * 1000).toISOString(),
   });
-  Object.assign(queue.getJob(jC.id), {
+  Object.assign(queue.getJob(jC.id)!, {
     status: 'completed',
     filepath: fC,
     completedAt: new Date(baseNow - 5 * 60 * 1000).toISOString(),
   });
 
-  // Stale orphan .part file (40m old > 30m partial window) & fresh orphan file (5m old -> kept)
   const stalePart = path.join(outDir, 'broken.mp4.part');
   const staleOrphan = path.join(outDir, 'old-orphan.mp4');
   const freshOrphan = path.join(outDir, 'fresh-orphan.mp4');
@@ -645,7 +641,7 @@ test('DownloadQueue cleanup enforces LRU disk quota and removes orphan/part file
 
   const stats = queue.runCleanup({ now: baseNow });
   assert.equal(stats.removedJobs, 1);
-  assert.equal(fs.existsSync(fA), false); // downloaded file evicted first
+  assert.equal(fs.existsSync(fA), false);
   assert.equal(fs.existsSync(fB), true);
   assert.equal(fs.existsSync(fC), true);
   assert.equal(fs.existsSync(stalePart), false);
@@ -656,33 +652,33 @@ test('DownloadQueue cleanup enforces LRU disk quota and removes orphan/part file
 });
 
 test('Cloudflare Worker gateway reports info, 503 when unconfigured, KV cache HIT/MISS, and forwards Bearer token', async () => {
-  const seenCalls = [];
-  const kvStore = new Map();
+  const seenCalls: Array<{ url: string; init?: RequestInit }> = [];
+  const kvStore = new Map<string, string>();
   const mockKV = {
-    get: async (k) => kvStore.get(k) || null,
-    put: async (k, v) => {
+    get: async (k: string) => kvStore.get(k) || null,
+    put: async (k: string, v: string) => {
       kvStore.set(k, v);
     },
   };
 
-  const mockFetch = async (url, init) => {
-    seenCalls.push({ url, init });
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    seenCalls.push({ url: String(input), init });
     return new Response(JSON.stringify({ title: 'Mock Video', url: 'https://youtu.be/abc' }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
     });
-  };
+  }) as typeof fetch;
 
   const app = createWorkerApp({ fetcher: mockFetch });
 
   const infoRes = await app.request('/api/gateway-info', {}, {});
   assert.equal(infoRes.status, 200);
-  assert.equal((await infoRes.json()).engineConfigured, false);
+  assert.equal(((await infoRes.json()) as { engineConfigured: boolean }).engineConfigured, false);
 
   const unconfiguredRes = await app.request('/api/queue', {}, {});
   assert.equal(unconfiguredRes.status, 503);
 
-  const env = {
+  const env: WorkerEnv = {
     MEDIA_ENGINE_URL: 'https://engine.example.com/',
     MEDIA_ENGINE_TOKEN: 'super-secret',
     INSPECT_CACHE: mockKV,
@@ -699,7 +695,7 @@ test('Cloudflare Worker gateway reports info, 503 when unconfigured, KV cache HI
   );
   assert.equal(res1.status, 200);
   assert.equal(res1.headers.get('X-Cache'), 'MISS');
-  assert.equal(seenCalls[0].init.headers.get('Authorization'), 'Bearer super-secret');
+  assert.equal(new Headers(seenCalls[0].init?.headers).get('Authorization'), 'Bearer super-secret');
 
   const res2 = await app.request(
     '/api/inspect',
@@ -716,5 +712,5 @@ test('Cloudflare Worker gateway reports info, 503 when unconfigured, KV cache HI
 
   const qRes = await app.request('/api/queue', {}, env);
   assert.equal(qRes.status, 200);
-  assert.equal(seenCalls[1].init.headers.get('Authorization'), 'Bearer super-secret');
+  assert.equal(new Headers(seenCalls[1].init?.headers).get('Authorization'), 'Bearer super-secret');
 });

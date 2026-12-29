@@ -6,12 +6,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { DownloadQueue } from './queue.mjs';
-import { formatFriendlyError, getBinaryStatus, inspectUrl, isValidHttpUrl } from './ytdlp.mjs';
+import { findProjectRoot } from '../scripts/ensure-binaries.js';
+import { DownloadQueue } from './queue.js';
+import type { DownloadJobInput, PublicJob } from './types.js';
+import { formatFriendlyError, getBinaryStatus, inspectUrl, isValidHttpUrl } from './ytdlp.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const ROOT_DIR = path.resolve(__dirname, '..');
+const ROOT_DIR = findProjectRoot(__dirname);
+
+export interface CreateAppOptions {
+  queue?: DownloadQueue;
+  engineToken?: string;
+}
 
 export function createApp({
   queue = new DownloadQueue({
@@ -19,7 +26,7 @@ export function createApp({
     defaultOutputDir: process.env.DEFAULT_OUTPUT_DIR || path.join(ROOT_DIR, 'downloads'),
   }),
   engineToken = (process.env.MEDIA_ENGINE_TOKEN || '').trim(),
-} = {}) {
+}: CreateAppOptions = {}) {
   const app = new Hono();
 
   app.use('/api/*', async (c, next) => {
@@ -46,12 +53,13 @@ export function createApp({
         binaries,
       });
     } catch (err) {
-      return c.json({ ok: false, error: err.message }, 500);
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ ok: false, error: message }, 500);
     }
   });
 
   app.post('/api/inspect', async (c) => {
-    let body;
+    let body: { url?: unknown; bypassCache?: unknown };
     try {
       body = await c.req.json();
     } catch {
@@ -73,12 +81,13 @@ export function createApp({
 
       return c.json(info);
     } catch (err) {
-      const rawMessage = err.stderr
-        ? String(err.stderr)
+      const execErr = err as { stderr?: string; message?: string };
+      const rawMessage = execErr.stderr
+        ? String(execErr.stderr)
             .split(/\r?\n/)
             .filter((l) => l.includes('ERROR:'))
-            .pop() || err.message
-        : err.message;
+            .pop() || execErr.message
+        : execErr.message;
       console.error('[inspect error]', rawMessage);
       return c.json({ error: formatFriendlyError(rawMessage) }, 422);
     }
@@ -91,7 +100,7 @@ export function createApp({
 
   app.post('/api/downloads', async (c) => {
     try {
-      const body = await c.req.json();
+      const body = (await c.req.json()) as DownloadJobInput & { items?: DownloadJobInput[] };
       if (Array.isArray(body?.items)) {
         const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
         const jobs = queue.enqueueBatch(
@@ -102,7 +111,8 @@ export function createApp({
       const job = queue.enqueue(body);
       return c.json({ job }, 201);
     } catch (err) {
-      return c.json({ error: formatFriendlyError(err.message) }, 400);
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ error: formatFriendlyError(message) }, 400);
     }
   });
 
@@ -138,7 +148,7 @@ export function createApp({
     const asciiFallback = basename.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_');
     const encodedName = encodeURIComponent(basename);
     queue.markDownloaded(job.id);
-    const webStream = Readable.toWeb(fs.createReadStream(job.filepath));
+    const webStream = Readable.toWeb(fs.createReadStream(job.filepath)) as unknown as BodyInit;
 
     return new Response(webStream, {
       status: 200,
@@ -154,20 +164,22 @@ export function createApp({
     const sessionId = (c.req.query('sessionId') || '').trim();
 
     return streamSSE(c, async (stream) => {
-      const send = (event, data) => stream.writeSSE({ event, data: JSON.stringify(data) }).catch(() => {});
+      const send = (event: string, data: unknown) =>
+        stream.writeSSE({ event, data: JSON.stringify(data) }).catch(() => {});
 
       await send('init', queue.getState({ sessionId }));
 
-      const matchesSession = (payload) => Boolean(sessionId) && payload?.sessionId === sessionId;
+      const matchesSession = (payload: { sessionId?: string }) =>
+        Boolean(sessionId) && payload?.sessionId === sessionId;
 
-      const onAdded = (job) => {
-        if (matchesSession(job)) send('job:added', job);
+      const onAdded = (job: PublicJob) => {
+        if (matchesSession(job)) void send('job:added', job);
       };
-      const onUpdated = (job) => {
-        if (matchesSession(job)) send('job:updated', job);
+      const onUpdated = (job: PublicJob) => {
+        if (matchesSession(job)) void send('job:updated', job);
       };
-      const onRemoved = (info) => {
-        if (matchesSession(info)) send('job:removed', { id: info.id });
+      const onRemoved = (info: { id: string; sessionId?: string }) => {
+        if (matchesSession(info)) void send('job:removed', { id: info.id });
       };
 
       queue.on('job:added', onAdded);
@@ -175,10 +187,10 @@ export function createApp({
       queue.on('job:removed', onRemoved);
 
       const heartbeat = setInterval(() => {
-        stream.write(': ping\n\n').catch(() => {});
+        void stream.write(': ping\n\n').catch(() => {});
       }, 25000);
 
-      await new Promise((resolve) => {
+      await new Promise<void>((resolve) => {
         stream.onAbort(() => {
           clearInterval(heartbeat);
           queue.off('job:added', onAdded);

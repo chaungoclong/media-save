@@ -1,6 +1,20 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { getBinaryPaths } from '../scripts/ensure-binaries.mjs';
+import { getBinaryPaths } from '../scripts/ensure-binaries.js';
+import type {
+  BinaryStatus,
+  BuildDownloadArgsOptions,
+  CachedSubtitleEntry,
+  ClipSpec,
+  DownloadJobInput,
+  InspectPlaylistResult,
+  InspectResult,
+  InspectSingleResult,
+  MediaFormat,
+  PlaylistEntry,
+  QuickOption,
+  SubtitleOption,
+} from './types.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -15,7 +29,7 @@ const VALID_PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks5h:']
 const INSPECT_CACHE_TTL_MS = 10 * 60 * 1000;
 const INSPECT_CACHE_MAX = 100;
 
-const LANG_NAME_MAP = {
+const LANG_NAME_MAP: Record<string, string> = {
   vi: 'Tiếng Việt',
   en: 'Tiếng Anh',
   ja: 'Tiếng Nhật',
@@ -53,14 +67,22 @@ const PREFERRED_LANG_ORDER = [
   'id',
 ];
 
-export class InspectCache {
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+export class InspectCache<T = unknown> {
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+  private readonly store = new Map<string, CacheEntry<T>>();
+
   constructor({ ttlMs = INSPECT_CACHE_TTL_MS, maxEntries = INSPECT_CACHE_MAX } = {}) {
     this.ttlMs = ttlMs;
     this.maxEntries = maxEntries;
-    this.store = new Map();
   }
 
-  get(key) {
+  get(key: string): T | null {
     const entry = this.store.get(key);
     if (!entry) return null;
     if (Date.now() > entry.expiresAt) {
@@ -72,7 +94,7 @@ export class InspectCache {
     return entry.value;
   }
 
-  set(key, value) {
+  set(key: string, value: T): void {
     if (this.store.has(key)) {
       this.store.delete(key);
     } else if (this.store.size >= this.maxEntries) {
@@ -82,30 +104,30 @@ export class InspectCache {
     this.store.set(key, { value, expiresAt: Date.now() + this.ttlMs });
   }
 
-  clear() {
+  clear(): void {
     this.store.clear();
   }
 }
 
-const inspectCache = new InspectCache();
-const subtitleUrlCache = new InspectCache();
+const inspectCache = new InspectCache<InspectResult>();
+const subtitleUrlCache = new InspectCache<CachedSubtitleEntry>();
 
-export function clearInspectCache() {
+export function clearInspectCache(): void {
   inspectCache.clear();
   subtitleUrlCache.clear();
 }
 
-function makeSubtitleCacheKey(url, lang, isAuto) {
+function makeSubtitleCacheKey(url: string, lang: string, isAuto: boolean): string {
   return `${String(url || '').trim()}|${String(lang || '')
     .trim()
     .toLowerCase()}|${Boolean(isAuto)}`;
 }
 
-export function getCachedSubtitleUrls(url, lang, isAuto = false) {
+export function getCachedSubtitleUrls(url: string, lang: string, isAuto = false): CachedSubtitleEntry | null {
   return subtitleUrlCache.get(makeSubtitleCacheKey(url, lang, isAuto));
 }
 
-function formatSrtTimestamp(ms) {
+function formatSrtTimestamp(ms: number): string {
   const safe = Math.max(0, Math.floor(ms));
   const h = Math.floor(safe / 3600000);
   const m = Math.floor((safe % 3600000) / 60000);
@@ -114,8 +136,8 @@ function formatSrtTimestamp(ms) {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(milli).padStart(3, '0')}`;
 }
 
-function normalizeVttTime(ts) {
-  const trimmed = ts.trim().split(/\s+/)[0];
+function normalizeVttTime(ts: string): string {
+  const trimmed = ts.trim().split(/\s+/)[0] || '';
   const parts = trimmed.split(':');
   if (parts.length === 2) {
     return `00:${parts[0].padStart(2, '0')}:${parts[1].replace('.', ',')}`;
@@ -126,11 +148,11 @@ function normalizeVttTime(ts) {
   return trimmed.replace('.', ',');
 }
 
-export function vttToSrt(vttText) {
+export function vttToSrt(vttText: string): string {
   if (typeof vttText !== 'string' || !vttText.trim()) return '';
   const cleaned = vttText.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   const blocks = cleaned.split(/\n{2,}/);
-  const cues = [];
+  const cues: string[] = [];
   let index = 1;
 
   for (const block of blocks) {
@@ -173,9 +195,23 @@ export function vttToSrt(vttText) {
   return cues.join('\n\n') + (cues.length ? '\n' : '');
 }
 
-export function json3ToSrt(jsonObj) {
+interface Json3Segment {
+  utf8?: string;
+}
+
+interface Json3Event {
+  tStartMs?: number;
+  dDurationMs?: number;
+  segs?: Json3Segment[];
+}
+
+export interface Json3Subtitle {
+  events?: Json3Event[];
+}
+
+export function json3ToSrt(jsonObj: Json3Subtitle | null | undefined): string {
   const events = Array.isArray(jsonObj?.events) ? jsonObj.events : [];
-  const cues = [];
+  const cues: string[] = [];
   let index = 1;
 
   for (const ev of events) {
@@ -187,8 +223,11 @@ export function json3ToSrt(jsonObj) {
       .trim();
     if (!text) continue;
 
-    const startMs = Number.isFinite(ev.tStartMs) ? ev.tStartMs : 0;
-    const durationMs = Number.isFinite(ev.dDurationMs) && ev.dDurationMs > 0 ? ev.dDurationMs : 2000;
+    const startMs = typeof ev.tStartMs === 'number' && Number.isFinite(ev.tStartMs) ? ev.tStartMs : 0;
+    const durationMs =
+      typeof ev.dDurationMs === 'number' && Number.isFinite(ev.dDurationMs) && ev.dDurationMs > 0
+        ? ev.dDurationMs
+        : 2000;
     cues.push(
       `${index}\n${formatSrtTimestamp(startMs)} --> ${formatSrtTimestamp(startMs + durationMs)}\n${text}`
     );
@@ -198,11 +237,11 @@ export function json3ToSrt(jsonObj) {
   return cues.join('\n\n') + (cues.length ? '\n' : '');
 }
 
-export function getJsRuntimeArg() {
+export function getJsRuntimeArg(): string {
   return `node:${process.execPath}`;
 }
 
-export function isYouTubeUrl(url) {
+export function isYouTubeUrl(url: string): boolean {
   if (typeof url !== 'string') return false;
   try {
     const host = new URL(url.trim()).hostname.toLowerCase();
@@ -212,9 +251,9 @@ export function isYouTubeUrl(url) {
   }
 }
 
-export const YOUTUBE_FALLBACK_CLIENTS = ['web_safari,tv_simply', 'mweb,web_embedded,ios'];
+export const YOUTUBE_FALLBACK_CLIENTS = ['web_safari,tv_simply', 'mweb,web_embedded,ios'] as const;
 
-export function isRetryableRateLimitError(rawError) {
+export function isRetryableRateLimitError(rawError: string): boolean {
   if (typeof rawError !== 'string') return false;
   const lower = rawError.toLowerCase();
   return (
@@ -226,13 +265,13 @@ export function isRetryableRateLimitError(rawError) {
   );
 }
 
-export function clampConcurrentFragments(value) {
-  const num = Number.parseInt(value, 10);
+export function clampConcurrentFragments(value: unknown): number {
+  const num = Number.parseInt(String(value), 10);
   if (!Number.isFinite(num)) return 2;
   return Math.min(16, Math.max(1, num));
 }
 
-export function sanitizeTemplate(template) {
+export function sanitizeTemplate(template: unknown): string {
   const raw = typeof template === 'string' ? template.trim() : '';
   if (!raw) return DEFAULT_FILENAME_TEMPLATE;
 
@@ -249,7 +288,7 @@ export function sanitizeTemplate(template) {
   return cleaned || DEFAULT_FILENAME_TEMPLATE;
 }
 
-export function isValidTimeValue(value) {
+export function isValidTimeValue(value: unknown): boolean {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
   if (!trimmed) return true;
@@ -264,7 +303,7 @@ export function isValidTimeValue(value) {
   return true;
 }
 
-function toSeconds(value) {
+function toSeconds(value: string): number | null {
   const trimmed = value.trim();
   const match = trimmed.match(TIME_PATTERN);
   if (!match) return null;
@@ -275,7 +314,7 @@ function toSeconds(value) {
   return hours * 3600 + minutes * 60 + seconds;
 }
 
-function formatSecondsAsTimestamp(totalSeconds) {
+function formatSecondsAsTimestamp(totalSeconds: number): string {
   const s = Math.max(0, Math.floor(totalSeconds));
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
@@ -283,7 +322,7 @@ function formatSecondsAsTimestamp(totalSeconds) {
   return [h, m, sec].map((n) => String(n).padStart(2, '0')).join(':');
 }
 
-export function normalizeTimeRange(start, end) {
+export function normalizeTimeRange(start: unknown, end: unknown): string | null {
   const s = typeof start === 'string' ? start.trim() : '';
   const e = typeof end === 'string' ? end.trim() : '';
   if (!s && !e) return null;
@@ -292,7 +331,7 @@ export function normalizeTimeRange(start, end) {
     throw new Error('Định dạng thời gian không hợp lệ. Dùng HH:MM:SS, MM:SS hoặc số giây.');
   }
 
-  const startSec = s ? toSeconds(s) : 0;
+  const startSec = s ? (toSeconds(s) ?? 0) : 0;
   const endSec = e ? toSeconds(e) : null;
 
   if (endSec !== null && endSec <= startSec) {
@@ -304,7 +343,7 @@ export function normalizeTimeRange(start, end) {
   return `*${startStr}-${endStr}`;
 }
 
-export function isValidHttpUrl(value) {
+export function isValidHttpUrl(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   try {
     const parsed = new URL(value.trim());
@@ -314,7 +353,7 @@ export function isValidHttpUrl(value) {
   }
 }
 
-export function isValidProxyUrl(value) {
+export function isValidProxyUrl(value: unknown): boolean {
   if (value === undefined || value === null) return true;
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
@@ -327,15 +366,16 @@ export function isValidProxyUrl(value) {
   }
 }
 
-export function buildCacheKey(spec = {}) {
+export function buildCacheKey(spec: Partial<DownloadJobInput> = {}): string {
   const url = typeof spec.url === 'string' ? spec.url.trim() : '';
-  const mode = ['video', 'audio', 'subtitle'].includes(spec.mode) ? spec.mode : 'video';
+  const mode = spec.mode === 'audio' || spec.mode === 'subtitle' ? spec.mode : 'video';
 
   let clipPart = '';
+  const clip = spec.clip as Partial<ClipSpec> | undefined;
   try {
-    clipPart = normalizeTimeRange(spec.clip?.start || '', spec.clip?.end || '') || '';
+    clipPart = normalizeTimeRange(clip?.start || '', clip?.end || '') || '';
   } catch {
-    clipPart = `${(spec.clip?.start || '').trim()}-${(spec.clip?.end || '').trim()}`;
+    clipPart = `${(clip?.start || '').trim()}-${(clip?.end || '').trim()}`;
   }
 
   if (mode === 'audio') {
@@ -390,7 +430,7 @@ export function buildCacheKey(spec = {}) {
   ]);
 }
 
-export function formatFriendlyError(rawMessage) {
+export function formatFriendlyError(rawMessage: unknown): string {
   const text = typeof rawMessage === 'string' ? rawMessage.trim() : '';
   if (!text) return 'Không thể xử lý link này. Vui lòng thử lại sau.';
 
@@ -458,7 +498,7 @@ export function formatFriendlyError(rawMessage) {
 }
 
 export function buildDownloadArgs(
-  job,
+  job: DownloadJobInput & { proxyUrl?: string; concurrentFragments?: number },
   {
     ffmpegPath,
     cookiesPath,
@@ -468,8 +508,8 @@ export function buildDownloadArgs(
     fallbackYouTubeClient = false,
     fallbackStage = 0,
     fallbackSubtitle = false,
-  } = {}
-) {
+  }: BuildDownloadArgsOptions = {}
+): string[] {
   const mode = job.mode || 'video';
   const effectiveStage =
     Number.isFinite(fallbackStage) && fallbackStage > 0
@@ -486,7 +526,7 @@ export function buildDownloadArgs(
         );
   const sleepRequests = effectiveStage >= 2 ? '1.5' : effectiveStage === 1 ? '1' : '0.5';
 
-  const args = [
+  const args: string[] = [
     '--newline',
     '--no-color',
     '--js-runtimes',
@@ -573,7 +613,7 @@ export function buildDownloadArgs(
     'after_move:FILEPATH:%(filepath)s'
   );
 
-  const quality = job.quality ? String(job.quality).trim() : 'best';
+  const quality = job.quality !== undefined ? String(job.quality).trim() : 'best';
   const formatId = job.formatId ? String(job.formatId).trim() : '';
 
   if (mode === 'audio') {
@@ -649,14 +689,20 @@ export function buildDownloadArgs(
   return args;
 }
 
-function cleanField(val) {
+function cleanField(val: string | undefined): string {
   if (!val) return '';
   const trimmed = val.trim();
   if (!trimmed || trimmed === 'NA' || trimmed === 'N/A' || trimmed === 'Unknown') return '';
   return trimmed;
 }
 
-export function parseProgressLine(line) {
+export type ParsedProgressEvent =
+  | { type: 'progress'; percent: number | null; speed: string; eta: string; totalSize: string }
+  | { type: 'filepath'; filepath: string }
+  | { type: 'subtitle_path'; filepath: string }
+  | { type: 'stage'; stage: string };
+
+export function parseProgressLine(line: string): ParsedProgressEvent | null {
   if (typeof line !== 'string') return null;
   const trimmed = line.trim();
   if (!trimmed) return null;
@@ -713,7 +759,7 @@ export function parseProgressLine(line) {
   return null;
 }
 
-function getResolutionBadge(height) {
+function getResolutionBadge(height: number): string {
   if (height >= 4320) return '8K';
   if (height >= 2160) return '4K';
   if (height >= 1440) return '2K';
@@ -723,7 +769,7 @@ function getResolutionBadge(height) {
   return '';
 }
 
-export function buildQuickOptions(formats, resolutions) {
+export function buildQuickOptions(formats: MediaFormat[], resolutions: number[]): QuickOption[] {
   const bestAudio = formats
     .filter((f) => f.hasAudio && !f.hasVideo)
     .sort((a, b) => (b.tbr || 0) - (a.tbr || 0))[0];
@@ -733,14 +779,14 @@ export function buildQuickOptions(formats, resolutions) {
     (a, b) => b - a
   );
   const heightsToUse = uniqueHeights.length > 0 ? uniqueHeights : [1080, 720, 480, 360, 240];
-  const options = [];
+  const options: QuickOption[] = [];
 
   for (const h of heightsToUse) {
     const videoMatch = formats
       .filter((f) => f.hasVideo && f.height === h)
       .sort((a, b) => (b.hasAudio ? 1 : 0) - (a.hasAudio ? 1 : 0) || (b.tbr || 0) - (a.tbr || 0))[0];
 
-    let estimatedSize = null;
+    let estimatedSize: number | null = null;
     if (videoMatch?.filesize) {
       estimatedSize = videoMatch.hasAudio ? videoMatch.filesize : videoMatch.filesize + bestAudioBytes;
     }
@@ -776,7 +822,7 @@ export function buildQuickOptions(formats, resolutions) {
   return options;
 }
 
-function getLanguageDisplayName(lang) {
+function getLanguageDisplayName(lang: string): string {
   const lower = String(lang).toLowerCase();
   if (LANG_NAME_MAP[lower]) return `${LANG_NAME_MAP[lower]} (${lang})`;
   const base = lower.split('-')[0];
@@ -784,8 +830,8 @@ function getLanguageDisplayName(lang) {
   return lang.toUpperCase();
 }
 
-function buildSubtitleOptions(manualSubs = [], autoSubs = []) {
-  const byLang = new Map();
+function buildSubtitleOptions(manualSubs: string[] = [], autoSubs: string[] = []): SubtitleOption[] {
+  const byLang = new Map<string, SubtitleOption>();
 
   for (const lang of manualSubs) {
     if (!lang || lang === 'live_chat') continue;
@@ -828,9 +874,56 @@ function buildSubtitleOptions(manualSubs = [], autoSubs = []) {
   return list.slice(0, 40);
 }
 
-function cacheSubtitleMap(info, sourceUrl, mapObj, isAuto) {
+interface RawYtDlpFormat {
+  format_id?: string;
+  ext?: string;
+  resolution?: string;
+  width?: number;
+  height?: number;
+  fps?: number;
+  vcodec?: string;
+  acodec?: string;
+  filesize?: number;
+  filesize_approx?: number;
+  tbr?: number;
+  format_note?: string;
+}
+
+interface RawYtDlpSubtitleTrack {
+  ext?: string;
+  url?: string;
+}
+
+interface RawYtDlpInfo {
+  _type?: string;
+  id?: string;
+  title?: string;
+  uploader?: string;
+  channel?: string;
+  creator?: string;
+  duration?: number;
+  thumbnail?: string;
+  thumbnails?: Array<{ url?: string }>;
+  extractor_key?: string;
+  extractor?: string;
+  webpage_url?: string;
+  original_url?: string;
+  url?: string;
+  ie_key?: string;
+  formats?: RawYtDlpFormat[];
+  subtitles?: Record<string, RawYtDlpSubtitleTrack[]>;
+  automatic_captions?: Record<string, RawYtDlpSubtitleTrack[]>;
+  entries?: RawYtDlpInfo[];
+}
+
+function cacheSubtitleMap(
+  info: RawYtDlpInfo,
+  sourceUrl: string,
+  mapObj: Record<string, RawYtDlpSubtitleTrack[]> | undefined,
+  isAuto: boolean
+): void {
   if (!mapObj || typeof mapObj !== 'object') return;
-  const urls = new Set();
+  const urls = new Set<string>();
   if (sourceUrl) urls.add(sourceUrl);
   if (info.webpage_url) urls.add(info.webpage_url);
   if (info.original_url) urls.add(info.original_url);
@@ -840,7 +933,7 @@ function cacheSubtitleMap(info, sourceUrl, mapObj, isAuto) {
     const vttEntry = entries.find((e) => e?.ext === 'vtt' && e?.url);
     const json3Entry = entries.find((e) => e?.ext === 'json3' && e?.url);
     if (!vttEntry && !json3Entry) continue;
-    const value = {
+    const value: CachedSubtitleEntry = {
       vttUrl: vttEntry?.url || null,
       json3Url: json3Entry?.url || null,
       title: info.title || 'subtitle',
@@ -852,18 +945,18 @@ function cacheSubtitleMap(info, sourceUrl, mapObj, isAuto) {
   }
 }
 
-function formatSingleMetadata(info, sourceUrl = '') {
+function formatSingleMetadata(info: RawYtDlpInfo, sourceUrl = ''): InspectSingleResult {
   const rawFormats = Array.isArray(info.formats) ? info.formats : [];
-  const heightSet = new Set();
-  const formats = [];
+  const heightSet = new Set<number>();
+  const formats: MediaFormat[] = [];
 
   for (const f of rawFormats) {
     if (!f || !f.format_id) continue;
-    const hasVideo = f.vcodec && f.vcodec !== 'none';
-    const hasAudio = f.acodec && f.acodec !== 'none';
+    const hasVideo = Boolean(f.vcodec && f.vcodec !== 'none');
+    const hasAudio = Boolean(f.acodec && f.acodec !== 'none');
     if (!hasVideo && !hasAudio) continue;
 
-    if (hasVideo && Number.isFinite(f.height) && f.height > 0) {
+    if (hasVideo && typeof f.height === 'number' && Number.isFinite(f.height) && f.height > 0) {
       heightSet.add(f.height);
     }
 
@@ -871,14 +964,14 @@ function formatSingleMetadata(info, sourceUrl = '') {
       formatId: f.format_id,
       ext: f.ext || '',
       resolution: f.resolution || (f.height ? `${f.width || '?'}x${f.height}` : hasAudio ? 'audio only' : ''),
-      height: Number.isFinite(f.height) ? f.height : null,
-      fps: Number.isFinite(f.fps) ? f.fps : null,
+      height: typeof f.height === 'number' && Number.isFinite(f.height) ? f.height : null,
+      fps: typeof f.fps === 'number' && Number.isFinite(f.fps) ? f.fps : null,
       vcodec: f.vcodec || 'none',
       acodec: f.acodec || 'none',
-      hasVideo: Boolean(hasVideo),
-      hasAudio: Boolean(hasAudio),
+      hasVideo,
+      hasAudio,
       filesize: f.filesize || f.filesize_approx || null,
-      tbr: Number.isFinite(f.tbr) ? Math.round(f.tbr) : null,
+      tbr: typeof f.tbr === 'number' && Number.isFinite(f.tbr) ? Math.round(f.tbr) : null,
       note: f.format_note || '',
     });
   }
@@ -901,7 +994,7 @@ function formatSingleMetadata(info, sourceUrl = '') {
     id: info.id || '',
     title: info.title || 'Không rõ tiêu đề',
     uploader: info.uploader || info.channel || info.creator || '',
-    duration: Number.isFinite(info.duration) ? info.duration : null,
+    duration: typeof info.duration === 'number' && Number.isFinite(info.duration) ? info.duration : null,
     thumbnail: info.thumbnail || (Array.isArray(info.thumbnails) && info.thumbnails.at(-1)?.url) || '',
     extractor: info.extractor_key || info.extractor || '',
     webpageUrl: info.webpage_url || info.original_url || '',
@@ -914,7 +1007,7 @@ function formatSingleMetadata(info, sourceUrl = '') {
   };
 }
 
-function formatPlaylistEntry(entry, index) {
+function formatPlaylistEntry(entry: RawYtDlpInfo, index: number): PlaylistEntry {
   let entryUrl = entry.webpage_url || entry.url || '';
   if (entryUrl && !entryUrl.startsWith('http')) {
     if (entry.ie_key === 'Youtube' || (entry.id && /^[a-zA-Z0-9_-]{11}$/.test(entry.id))) {
@@ -929,12 +1022,19 @@ function formatPlaylistEntry(entry, index) {
     id: entry.id || String(index + 1),
     title: entry.title || `Video ${index + 1}`,
     url: entryUrl,
-    duration: Number.isFinite(entry.duration) ? entry.duration : null,
+    duration: typeof entry.duration === 'number' && Number.isFinite(entry.duration) ? entry.duration : null,
     thumbnail,
   };
 }
 
-export async function inspectUrl(url, { bypassCache = false, proxyUrl = '', cookiesPath = '' } = {}) {
+export async function inspectUrl(
+  url: string,
+  {
+    bypassCache = false,
+    proxyUrl = '',
+    cookiesPath = '',
+  }: { bypassCache?: boolean; proxyUrl?: string; cookiesPath?: string } = {}
+): Promise<InspectResult> {
   if (!isValidHttpUrl(url)) {
     throw new Error('URL không hợp lệ. Vui lòng nhập đường dẫn bắt đầu bằng http:// hoặc https://');
   }
@@ -977,12 +1077,12 @@ export async function inspectUrl(url, { bypassCache = false, proxyUrl = '', cook
     { maxBuffer: 25 * 1024 * 1024, timeout: 60000 }
   );
 
-  const parsed = JSON.parse(flatResult.stdout);
-  let result;
+  const parsed = JSON.parse(flatResult.stdout) as RawYtDlpInfo;
+  let result: InspectResult;
 
   if (parsed._type === 'playlist' && Array.isArray(parsed.entries) && parsed.entries.length > 0) {
     const entries = parsed.entries.filter(Boolean).map(formatPlaylistEntry);
-    result = {
+    const playlist: InspectPlaylistResult = {
       isPlaylist: true,
       id: parsed.id || '',
       title: parsed.title || 'Playlist',
@@ -992,6 +1092,7 @@ export async function inspectUrl(url, { bypassCache = false, proxyUrl = '', cook
       count: entries.length,
       entries,
     };
+    result = playlist;
   } else if (Array.isArray(parsed.formats) && parsed.formats.length > 0) {
     result = formatSingleMetadata(parsed, trimmedUrl);
   } else {
@@ -1000,14 +1101,14 @@ export async function inspectUrl(url, { bypassCache = false, proxyUrl = '', cook
       ['--dump-single-json', '--no-warnings', '--no-playlist', ...extraArgs, trimmedUrl],
       { maxBuffer: 25 * 1024 * 1024, timeout: 60000 }
     );
-    result = formatSingleMetadata(JSON.parse(fullResult.stdout), trimmedUrl);
+    result = formatSingleMetadata(JSON.parse(fullResult.stdout) as RawYtDlpInfo, trimmedUrl);
   }
 
   inspectCache.set(cacheKey, result);
   return { ...result, cached: false };
 }
 
-async function readVersion(binPath, flag) {
+async function readVersion(binPath: string | null, flag: string): Promise<string | null> {
   if (!binPath) return null;
   try {
     const { stdout } = await execFileAsync(binPath, [flag], { timeout: 8000 });
@@ -1022,7 +1123,7 @@ async function readVersion(binPath, flag) {
   }
 }
 
-export async function getBinaryStatus() {
+export async function getBinaryStatus(): Promise<BinaryStatus> {
   const paths = getBinaryPaths();
   const [ytDlpVersion, ffmpegVersion] = await Promise.all([
     readVersion(paths.ytDlpPath, '--version'),

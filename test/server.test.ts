@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DownloadQueue } from '../src/queue.mjs';
-import { createApp } from '../src/server.mjs';
+import { DownloadQueue } from '../src/queue.js';
+import { createApp } from '../src/server.js';
 
 function makeTempQueue() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fd-server-test-'));
@@ -22,7 +22,10 @@ test('GET /api/health returns JSON with binaries info', async () => {
     const app = createApp({ queue, engineToken: '' });
     const res = await app.request('/api/health');
     assert.equal(res.status, 200);
-    const body = await res.json();
+    const body = (await res.json()) as {
+      mode: string;
+      binaries: { ytDlp: { available: boolean }; ffmpeg: { available: boolean } };
+    };
     assert.equal(body.mode, 'media-engine');
     assert.ok(body.binaries);
     assert.equal(typeof body.binaries.ytDlp.available, 'boolean');
@@ -46,7 +49,7 @@ test('GET /api/queue returns empty list without sessionId and isolates sessions'
     assert.deepEqual(await rOther.json(), { jobs: [] });
 
     const rOwner = await app.request('/api/queue?sessionId=s1');
-    const ownerJson = await rOwner.json();
+    const ownerJson = (await rOwner.json()) as { jobs: Array<{ title: string }> };
     assert.equal(ownerJson.jobs.length, 1);
     assert.equal(ownerJson.jobs[0].title, 'A');
   } finally {
