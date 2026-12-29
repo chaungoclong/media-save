@@ -1,6 +1,5 @@
 import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
-import { serveStatic } from '@hono/node-server/serve-static';
 import { streamSSE } from 'hono/streaming';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -202,12 +201,7 @@ export function createApp({
     });
   });
 
-  app.use(
-    '/*',
-    serveStatic({
-      root: path.relative(process.cwd(), path.join(ROOT_DIR, 'public')) || './public',
-    })
-  );
+  app.get('/', (c) => c.json({ ok: true, service: 'mediasave-engine', health: '/api/health' }));
 
   return app;
 }

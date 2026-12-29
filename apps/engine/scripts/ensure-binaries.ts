@@ -9,12 +9,16 @@ const __dirname = path.dirname(__filename);
 
 export function findProjectRoot(startDir: string): string {
   let dir = path.resolve(startDir);
+  let fallbackPkgDir: string | null = null;
   while (true) {
-    if (fs.existsSync(path.join(dir, 'package.json'))) {
+    if (fs.existsSync(path.join(dir, 'pnpm-workspace.yaml'))) {
       return dir;
     }
+    if (!fallbackPkgDir && fs.existsSync(path.join(dir, 'package.json'))) {
+      fallbackPkgDir = dir;
+    }
     const parent = path.dirname(dir);
-    if (parent === dir) return path.resolve(startDir);
+    if (parent === dir) return fallbackPkgDir || path.resolve(startDir);
     dir = parent;
   }
 }

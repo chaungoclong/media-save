@@ -5,14 +5,14 @@ import tseslint from 'typescript-eslint';
 export default [
   {
     ignores: [
-      'node_modules/**',
-      'dist/**',
+      '**/node_modules/**',
+      '**/dist/**',
       'bin/**',
       'data/**',
       'downloads/**',
       'coverage/**',
       '.idea/**',
-      '.wrangler/**',
+      '**/.wrangler/**',
     ],
   },
   js.configs.recommended,
@@ -21,7 +21,12 @@ export default [
     files: ['**/*.ts'],
   })),
   {
-    files: ['src/**/*.ts', 'scripts/**/*.ts', 'test/**/*.ts'],
+    files: [
+      'apps/engine/src/**/*.ts',
+      'apps/engine/scripts/**/*.ts',
+      'apps/engine/test/**/*.ts',
+      'apps/web/test/**/*.ts',
+    ],
     languageOptions: {
       ecmaVersion: 2024,
       sourceType: 'module',
@@ -39,7 +44,7 @@ export default [
     },
   },
   {
-    files: ['worker/**/*.ts'],
+    files: ['apps/web/src/**/*.ts'],
     languageOptions: {
       ecmaVersion: 2024,
       sourceType: 'module',
@@ -73,7 +78,7 @@ export default [
     },
   },
   {
-    files: ['public/**/*.js'],
+    files: ['apps/web/public/**/*.js'],
     languageOptions: {
       ecmaVersion: 2024,
       sourceType: 'module',

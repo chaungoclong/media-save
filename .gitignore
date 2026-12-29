@@ -1,5 +1,7 @@
 node_modules/
+**/node_modules/
 dist/
+**/dist/
 bin/
 data/
 downloads/
@@ -12,3 +14,4 @@ coverage/
 !.env.example
 *.tmp
 .wrangler/
+**/.wrangler/

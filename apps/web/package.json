@@ -1,0 +1,18 @@
+{
+  "name": "@mediasave/web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "build:test": "tsc -p tsconfig.test.json",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "pnpm build:test && node --test dist/test/*.test.js",
+    "test:coverage": "pnpm build:test && node --test --experimental-test-coverage dist/test/*.test.js"
+  },
+  "dependencies": {
+    "hono": "^4.7.0"
+  }
+}

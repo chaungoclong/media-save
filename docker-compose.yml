@@ -1,11 +1,13 @@
 services:
-  media-engine:
-    build: .
+  engine:
+    build:
+      context: .
+      dockerfile: apps/engine/Dockerfile
     container_name: media-downloader-engine
     init: true
     restart: unless-stopped
     ports:
-      - '${BIND_HOST:-0.0.0.0}:${PORT:-3456}:3456'
+      - '${BIND_HOST:-0.0.0.0}:${ENGINE_PORT:-3456}:3456'
     environment:
       - PORT=3456
       - MEDIA_ENGINE_TOKEN=${MEDIA_ENGINE_TOKEN:-}
@@ -21,3 +23,17 @@ services:
     volumes:
       - ./downloads:/app/downloads
       - ./data:/app/data
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    container_name: media-downloader-web
+    restart: unless-stopped
+    depends_on:
+      - engine
+    ports:
+      - '${BIND_HOST:-0.0.0.0}:${WEB_PORT:-8787}:8787'
+    environment:
+      - MEDIA_ENGINE_URL=http://engine:3456
+      - MEDIA_ENGINE_TOKEN=${MEDIA_ENGINE_TOKEN:-}

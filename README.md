@@ -2,17 +2,52 @@
 
 Công cụ web tối giản, hướng tới người dùng cuối để tải **video (MP4)**, **âm thanh (MP3 / M4A)** và **phụ đề (SRT)** từ YouTube, Facebook, TikTok, Instagram, X, Vimeo và hơn 1000 nền tảng khác.
 
-## Chạy nhanh bằng Docker (1 lệnh)
+## Cấu trúc Monorepo (`pnpm workspaces`)
 
-Chỉ cần máy có Docker & Docker Compose:
+Dự án gồm **2 app hoàn toàn độc lập** (không gọi chéo file nhau):
+
+```text
+.
+├── apps/
+│   ├── web/             # @mediasave/web — Frontend (public/) + Edge Proxy (Cloudflare Workers)
+│   │   ├── Dockerfile   # Chỉ dùng để chạy thử FE/Worker trong Docker local
+│   │   ├── package.json
+│   │   ├── public/      # app.js, index.html, styles.css
+│   │   ├── src/index.ts # Edge Proxy /api/* + KV cache + Static Assets
+│   │   ├── test/web.test.ts
+│   │   └── wrangler.toml
+│   └── engine/          # @mediasave/engine — Backend API (Node.js + Hono + yt-dlp + ffmpeg)
+│       ├── Dockerfile
+│       ├── package.json
+│       ├── scripts/
+│       ├── src/
+│       └── test/
+├── docker-compose.yml
+├── pnpm-workspace.yaml
+└── tsconfig.base.json
+```
+
+- **`apps/web` (FE)**: Phục vụ giao diện tĩnh (`public/`) từ Cloudflare CDN (`[assets]`), cache metadata `/api/inspect` bằng KV, gắn `Bearer token` rồi proxy `/api/*` sang BE.
+- **`apps/engine` (BE)**: Thuần Backend API — xử lý `yt-dlp`, `ffmpeg`, hàng đợi tải ngầm, SSE tiến độ và tự dọn ổ đĩa. Không chứa code FE.
+
+## Chạy Local bằng Docker Compose
+
+Chạy cả **FE (`web`) + BE (`engine`)**:
 
 ```bash
 docker compose up -d --build
 ```
 
-Sau đó mở trình duyệt tại **http://localhost:3456**. Container đã đóng gói sẵn Node.js 22 (`dist/`), `pnpm`, `ffmpeg`, `yt-dlp` và `HEALTHCHECK`.
+- FE (giao diện người dùng): **http://localhost:8787**
+- BE (API Media Engine): **http://localhost:3456** (`/api/health`)
 
-- Tùy biến cấu hình (cổng, `MEDIA_ENGINE_TOKEN`, `PROXY_URL`, `COOKIES_FILE`, TTL dọn file...): sao chép [.env.example](.env.example) thành `.env` rồi chỉnh theo nhu cầu.
+Chỉ chạy riêng BE:
+
+```bash
+docker compose up -d --build engine
+```
+
+Tùy biến cấu hình (`ENGINE_PORT`, `WEB_PORT`, `MEDIA_ENGINE_TOKEN`, `PROXY_URL`, `COOKIES_FILE`, TTL dọn file...): sao chép [.env.example](.env.example) thành `.env` rồi chỉnh theo nhu cầu.
 
 ## Chạy Local (không Docker)
 
@@ -20,29 +55,43 @@ Yêu cầu: **Node.js >= 22** và **pnpm** (`corepack enable`).
 
 ```bash
 pnpm install
-pnpm setup
-pnpm dev
+pnpm setup       # tải yt-dlp về bin/yt-dlp
+pnpm dev:engine  # chạy BE tại http://localhost:3456
+pnpm dev:web     # chạy FE + Cloudflare Worker local tại http://localhost:8787
 ```
 
-Mở **http://localhost:3456**.
+## Deploy Production
+
+### 1. Deploy Backend (`apps/engine`) lên Render / Railway / VPS
+
+- Kết nối repo với cấu hình Docker:
+  - **Dockerfile Path**: `apps/engine/Dockerfile`
+  - **Docker Context**: `.` *(thư mục gốc repo)*
+- Render/Railway tự inject biến `PORT` (container và `HEALTHCHECK` tự động đọc `${PORT:-3456}`).
+- Cấu hình biến môi trường: đặt `MEDIA_ENGINE_TOKEN` (khớp với FE) và tùy chọn `COOKIES_FILE` / `PROXY_URL` theo [.env.example](.env.example).
+
+### 2. Deploy Frontend (`apps/web`) lên Cloudflare Workers
+
+Deploy **trực tiếp từ source**, **không dùng Docker**:
+
+1. Điền `MEDIA_ENGINE_URL` trong [apps/web/wrangler.toml](apps/web/wrangler.toml) (trỏ về HTTPS của BE).
+2. Đặt token khớp với BE:
+   ```bash
+   pnpm --filter @mediasave/web exec wrangler secret put MEDIA_ENGINE_TOKEN
+   ```
+3. Deploy:
+   ```bash
+   pnpm deploy:web
+   ```
+   *(Hoặc kết nối Cloudflare Git Integration với root directory là `apps/web`.)*
 
 ## Kiểm tra chất lượng code
 
 ```bash
-pnpm check          # typecheck + lint + format:check + test
+pnpm check          # typecheck + lint + format:check + test (cả 2 app)
+pnpm build:engine   # build riêng @mediasave/engine
 pnpm test:coverage  # build + chạy test kèm báo cáo coverage
 ```
-
-## Kiến trúc Hybrid (Cloudflare Workers + Docker Media Engine)
-
-- **Gateway (`worker/index.ts` + `wrangler.toml`)**: Chạy trên **Cloudflare Workers** (Hono + Static Assets + tùy chọn KV cache `/api/inspect`).
-- **Media Engine (`src/server.ts` + `Dockerfile`)**: Chạy `yt-dlp` & `ffmpeg` trong container Docker.
-
-Deploy Gateway lên Cloudflare Workers:
-
-1. Điền `MEDIA_ENGINE_URL` trong [wrangler.toml](wrangler.toml) (trỏ về HTTPS của Media Engine).
-2. Đặt token khớp với server: `pnpm dlx wrangler secret put MEDIA_ENGINE_TOKEN`.
-3. Deploy: `pnpm dlx wrangler deploy`.
 
 ## Tài liệu lỗi đã gặp
 

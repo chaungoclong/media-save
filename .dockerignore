@@ -1,5 +1,7 @@
 node_modules
+**/node_modules
 dist
+**/dist
 bin
 data
 downloads
@@ -9,6 +11,7 @@ coverage
 .idea
 .vscode
 .wrangler
+**/.wrangler
 issues
 *.log
 *.tmp

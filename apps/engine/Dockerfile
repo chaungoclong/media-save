@@ -7,14 +7,13 @@ RUN corepack enable
 
 WORKDIR /app
 
-COPY package.json pnpm-lock.yaml tsconfig.json ./
-RUN pnpm install --frozen-lockfile
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY apps/engine/package.json apps/engine/tsconfig.json ./apps/engine/
+RUN pnpm install --filter @mediasave/engine... --frozen-lockfile
 
-COPY src/ ./src/
-COPY scripts/ ./scripts/
-COPY worker/ ./worker/
-COPY test/ ./test/
-RUN pnpm build
+COPY apps/engine/src/ ./apps/engine/src/
+COPY apps/engine/scripts/ ./apps/engine/scripts/
+RUN pnpm --filter @mediasave/engine build
 
 FROM node:22-slim
 
@@ -37,11 +36,11 @@ RUN ARCH="$(dpkg --print-architecture)" \
   && curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/${ASSET}" -o /app/bin/yt-dlp \
   && chmod 0755 /app/bin/yt-dlp
 
-COPY package.json pnpm-lock.yaml ./
-RUN pnpm install --prod --frozen-lockfile
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY apps/engine/package.json ./apps/engine/
+RUN pnpm install --filter @mediasave/engine... --prod --frozen-lockfile --ignore-scripts
 
-COPY --from=builder /app/dist ./dist
-COPY public/ ./public/
+COPY --from=builder /app/apps/engine/dist ./apps/engine/dist
 
 RUN mkdir -p /app/downloads /app/data
 
@@ -51,6 +50,6 @@ ENV PORT=3456
 EXPOSE 3456
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:3456/api/health || exit 1
+  CMD sh -c 'curl -fsS "http://127.0.0.1:${PORT:-3456}/api/health" || exit 1'
 
-CMD ["node", "dist/src/server.js"]
+CMD ["node", "apps/engine/dist/src/server.js"]

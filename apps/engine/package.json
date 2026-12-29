@@ -1,0 +1,21 @@
+{
+  "name": "@mediasave/engine",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "build:test": "tsc -p tsconfig.test.json",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "setup": "pnpm build && node dist/scripts/ensure-binaries.js",
+    "start": "node dist/src/server.js",
+    "dev": "pnpm build && node dist/src/server.js",
+    "test": "pnpm build:test && node --test dist/test/*.test.js",
+    "test:coverage": "pnpm build:test && node --test --experimental-test-coverage dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.14.0",
+    "ffmpeg-static": "^5.2.0",
+    "hono": "^4.7.0"
+  }
+}

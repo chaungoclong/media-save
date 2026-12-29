@@ -1,5 +1,7 @@
 node_modules
+**/node_modules
 dist
+**/dist
 pnpm-lock.yaml
 bin
 data
@@ -7,4 +9,5 @@ downloads
 coverage
 .idea
 .wrangler
+**/.wrangler
 *.md
