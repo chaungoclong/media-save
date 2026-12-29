@@ -1,0 +1,9 @@
+node_modules
+package-lock.json
+bin
+data
+downloads
+coverage
+.idea
+.wrangler
+*.md

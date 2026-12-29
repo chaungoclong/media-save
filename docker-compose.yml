@@ -1,0 +1,23 @@
+services:
+  media-engine:
+    build: .
+    container_name: media-downloader-engine
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:3456:3456'
+    environment:
+      - PORT=3456
+      # Cơ chế tự động dọn file trên server (TTL + sau khi tải + quota dung lượng LRU)
+      - FILE_TTL_MINUTES=60
+      - POST_DOWNLOAD_TTL_MINUTES=10
+      - MAX_STORAGE_MB=2048
+      - CLEANUP_INTERVAL_SECONDS=300
+      # Cấu hình vận hành phía server (ẩn khỏi giao diện end-user)
+      # - MEDIA_ENGINE_TOKEN=thay-bang-chuoi-bi-mat
+      # - MAX_CONCURRENT=2
+      # - CONCURRENT_FRAGMENTS=2
+      # - PROXY_URL=http://user:pass@proxy-host:8080
+      # - COOKIES_FILE=/app/data/cookies.txt
+    volumes:
+      - ./downloads:/app/downloads
+      - ./data:/app/data

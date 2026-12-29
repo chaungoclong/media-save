@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        const saved = localStorage.getItem('color-scheme');
+        if (saved === 'light' || saved === 'dark') {
+          document.querySelector('meta[name="color-scheme"]').content = saved;
+        }
+      } catch {}
+    </script>
+    <title>MediaSave — Tải Video &amp; MP3 Miễn Phí</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="navbar">
+      <div class="nav-inner">
+        <a href="/" class="brand">
+          <span class="brand-logo" aria-hidden="true">
+            <svg
+              width="20"
+              height="20"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M12 3v12" />
+              <path d="m7 10 5 5 5-5" />
+              <path d="M5 21h14" />
+            </svg>
+          </span>
+          <span class="brand-text">
+            <strong>MediaSave</strong>
+            <small>Tải Video &amp; Nhạc</small>
+          </span>
+        </a>
+
+        <button
+          type="button"
+          id="theme-toggle-btn"
+          class="icon-btn"
+          aria-label="Chuyển giao diện sáng hoặc tối"
+          title="Chuyển sáng/tối"
+        >
+          <span class="theme-icon-light" aria-hidden="true">🌙</span>
+          <span class="theme-icon-dark" aria-hidden="true">☀️</span>
+          <span class="visually-hidden">Chuyển đổi sáng tối</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="page">
+      <div id="service-banner" class="alert alert-warn" role="alert" hidden>
+        Hệ thống đang tạm bảo trì hoặc chưa sẵn sàng. Vui lòng thử lại sau ít phút.
+      </div>
+
+      <!-- Hero Search / Paste Box -->
+      <section class="hero-card" aria-label="Nhập liên kết video">
+        <h1 class="hero-title">Tải Video &amp; Âm thanh Miễn phí</h1>
+        <p class="hero-subtitle">
+          Dán liên kết YouTube, Facebook, TikTok, Instagram... để tải MP4 &amp; MP3 tốc độ cao
+        </p>
+
+        <div id="single-input-section">
+          <form id="inspect-form" class="search-form" novalidate>
+            <label for="single-url" class="visually-hidden">Dán liên kết video hoặc playlist</label>
+            <div class="search-box">
+              <input
+                type="url"
+                id="single-url"
+                name="url"
+                required
+                autocomplete="off"
+                placeholder="Dán liên kết video vào đây..."
+                data-error="single-url-error"
+              />
+              <button
+                type="button"
+                id="clear-url-btn"
+                class="inline-clear-btn"
+                aria-label="Xóa liên kết"
+                title="Xóa"
+                hidden
+              >
+                ✕
+              </button>
+              <button type="button" id="paste-url-btn" class="btn-paste" title="Dán từ clipboard">Dán</button>
+            </div>
+            <button type="submit" id="inspect-btn" class="btn btn-start">Bắt đầu</button>
+          </form>
+          <div id="single-url-error" class="error-msg" role="alert">
+            Vui lòng dán đường dẫn hợp lệ bắt đầu bằng https:// hoặc http://
+          </div>
+
+          <div class="hero-meta">
+            <div class="platform-tags" aria-label="Các nền tảng hỗ trợ">
+              <span>YouTube</span>
+              <span>Facebook</span>
+              <span>TikTok</span>
+              <span>Instagram</span>
+              <span>X / Vimeo</span>
+            </div>
+          </div>
+        </div>
+
+        <div id="inspect-loading" class="loading-bar" aria-live="polite" hidden>
+          <span class="spinner" aria-hidden="true"></span>
+          <span>Đang lấy thông tin video...</span>
+        </div>
+
+        <div id="inspect-error" class="alert alert-error" role="alert" hidden></div>
+      </section>
+
+      <!-- 2-Column Result Card (ytsave.to style) -->
+      <section id="result-card" class="result-card" hidden aria-label="Kết quả phân tích video">
+        <!-- Single Video: 2-Column Preview + Format Table -->
+        <div id="single-result" class="result-grid" hidden>
+          <div class="result-left">
+            <div class="thumb-wrap">
+              <img id="preview-thumb" src="" alt="Ảnh thu nhỏ video" loading="lazy" />
+              <span id="preview-duration" class="duration-badge" hidden></span>
+            </div>
+            <span id="preview-platform" class="platform-pill"></span>
+            <h2 id="preview-title" class="video-title"></h2>
+            <p id="preview-uploader" class="video-author"></p>
+          </div>
+
+          <div class="result-right">
+            <div class="format-tabs" role="tablist" aria-label="Loại file">
+              <button type="button" role="tab" id="tab-video" class="fmt-tab active" aria-selected="true">
+                🎬 Video
+              </button>
+              <button type="button" role="tab" id="tab-audio" class="fmt-tab" aria-selected="false">
+                🎵 Âm thanh
+              </button>
+              <button type="button" role="tab" id="tab-subtitle" class="fmt-tab" aria-selected="false">
+                💬 Phụ đề
+              </button>
+            </div>
+
+            <div class="table-wrap">
+              <table id="download-table" class="download-table">
+                <thead>
+                  <tr>
+                    <th id="table-col-1">Định dạng</th>
+                    <th id="table-col-2">Dung lượng</th>
+                    <th class="col-action">Hành động</th>
+                  </tr>
+                </thead>
+                <tbody id="format-table-body"></tbody>
+              </table>
+              <p id="subtitle-empty" class="table-empty" hidden>Video này hiện không có phụ đề khả dụng.</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Playlist View -->
+        <div id="playlist-result" class="playlist-wrap" hidden>
+          <div class="playlist-top">
+            <div>
+              <h2 id="playlist-title" class="video-title">Danh sách phát</h2>
+              <p id="playlist-count" class="video-author"></p>
+            </div>
+            <div class="playlist-toolbar">
+              <select id="playlist-preset" aria-label="Chất lượng tải playlist">
+                <option value="video:1080" selected>MP4 — 1080p</option>
+                <option value="video:720">MP4 — 720p</option>
+                <option value="audio:mp3:320K">MP3 — 320kbps</option>
+                <option value="audio:mp3:128K">MP3 — 128kbps</option>
+              </select>
+              <button type="button" id="playlist-download-btn" class="btn btn-download btn-sm">
+                ⬇ Tải đã chọn
+              </button>
+            </div>
+          </div>
+
+          <div class="playlist-select-bar">
+            <button type="button" id="pl-select-all" class="link-btn">Chọn tất cả</button>
+            <span aria-hidden="true">•</span>
+            <button type="button" id="pl-clear-all" class="link-btn">Bỏ chọn</button>
+          </div>
+
+          <ul id="playlist-list" class="playlist-list"></ul>
+        </div>
+      </section>
+
+      <!-- 3-Step Guide Strip -->
+      <section id="guide-section" class="guide-section" aria-label="Cách tải video">
+        <h2 class="guide-heading">Cách tải video chỉ với 3 bước</h2>
+        <div class="guide-grid">
+          <article class="guide-card">
+            <span class="guide-step">1</span>
+            <h3>Sao chép liên kết</h3>
+            <p>Sao chép đường dẫn video hoặc nhạc từ YouTube, Facebook, TikTok, Instagram...</p>
+          </article>
+          <article class="guide-card">
+            <span class="guide-step">2</span>
+            <h3>Dán &amp; chọn chất lượng</h3>
+            <p>
+              Dán link vào ô phía trên, bấm <strong>Bắt đầu</strong> rồi chọn MP4 (HD/Full HD/4K) hoặc MP3.
+            </p>
+          </article>
+          <article class="guide-card">
+            <span class="guide-step">3</span>
+            <h3>Bấm Tải về</h3>
+            <p>Hệ thống xử lý nhanh và tự động lưu file trực tiếp về thiết bị của bạn.</p>
+          </article>
+        </div>
+      </section>
+    </main>
+
+    <!-- Conversion / Download Progress Modal -->
+    <dialog id="download-modal" class="dl-modal" aria-labelledby="modal-title">
+      <div class="modal-inner">
+        <div class="modal-header">
+          <h2 id="modal-title" class="modal-title">Đang chuẩn bị tải...</h2>
+          <button type="button" id="modal-close-x" class="inline-clear-btn" aria-label="Đóng hộp thoại">
+            ✕
+          </button>
+        </div>
+
+        <div class="modal-body">
+          <p id="modal-video-title" class="modal-video-title"></p>
+          <span id="modal-quality-pill" class="quality-pill"></span>
+
+          <div id="modal-progress-wrap" class="modal-progress-wrap">
+            <div class="modal-progress-track">
+              <progress id="modal-progress" max="100" value="0"></progress>
+              <span id="modal-pct" class="modal-pct">0%</span>
+            </div>
+            <p id="modal-stage" class="modal-stage">Đang kết nối...</p>
+          </div>
+
+          <div id="modal-success-box" class="modal-result modal-success" hidden>
+            <span class="modal-result-icon" aria-hidden="true">✓</span>
+            <p>Tệp đã sẵn sàng! Trình duyệt sẽ tự động tải về.</p>
+          </div>
+
+          <div id="modal-error-box" class="modal-result modal-error" hidden>
+            <p id="modal-error-text"></p>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <a id="modal-save-btn" class="btn btn-download btn-modal" href="#" download hidden>
+            ⬇ Lưu file về máy
+          </a>
+          <button type="button" id="modal-retry-btn" class="btn btn-start btn-modal" hidden>Thử lại</button>
+          <button type="button" id="modal-cancel-btn" class="btn btn-ghost" hidden>Hủy tải</button>
+          <button type="button" id="modal-done-btn" class="btn btn-ghost" hidden>Đóng</button>
+        </div>
+      </div>
+    </dialog>
+
+    <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

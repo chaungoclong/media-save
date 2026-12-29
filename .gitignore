@@ -1,0 +1,12 @@
+node_modules/
+bin/
+data/
+downloads/
+coverage/
+.idea/
+.vscode/
+.DS_Store
+.env
+.env.*
+*.tmp
+.wrangler/

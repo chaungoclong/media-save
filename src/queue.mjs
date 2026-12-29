@@ -1,0 +1,1077 @@
+import { EventEmitter } from 'node:events';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { getBinaryPaths } from '../scripts/ensure-binaries.mjs';
+import {
+  DEFAULT_FILENAME_TEMPLATE,
+  YOUTUBE_FALLBACK_CLIENTS,
+  buildCacheKey,
+  buildDownloadArgs,
+  clampConcurrentFragments,
+  formatFriendlyError,
+  getCachedSubtitleUrls,
+  isRetryableRateLimitError,
+  isValidHttpUrl,
+  isValidProxyUrl,
+  isYouTubeUrl,
+  json3ToSrt,
+  normalizeTimeRange,
+  parseProgressLine,
+  sanitizeTemplate,
+  vttToSrt,
+} from './ytdlp.mjs';
+
+const BROWSER_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const RATE_LIMIT_429_DELAY_MS = 3000;
+const RATE_LIMIT_403_DELAY_MS = 1500;
+
+function sanitizeFilenameBase(name) {
+  const cleaned =
+    String(name || 'subtitle')
+      .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim() || 'subtitle';
+  // Truncate safely by UTF-8 byte length (<= 120 bytes) without splitting multi-byte chars
+  let out = '';
+  let bytes = 0;
+  for (const ch of cleaned) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (bytes + chBytes > 120) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  return out.trim() || 'subtitle';
+}
+
+const FINISHED_STATUSES = new Set(['completed', 'error', 'cancelled']);
+const PROGRESS_THROTTLE_MS = 250;
+const MAX_JOB_LOGS = 80;
+const COMPANION_SUB_EXTS = new Set(['.srt', '.vtt', '.ass']);
+const PARTIAL_FILE_EXTS = new Set(['.part', '.ytdl', '.temp']);
+
+function clampInt(value, fallback, min, max) {
+  const num = Number.parseInt(value, 10);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
+
+function clampFloat(value, fallback, min, max) {
+  const num = Number.parseFloat(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
+
+export function isPathInsideDir(filePath, dirPath) {
+  if (!filePath || !dirPath) return false;
+  const resolvedFile = path.resolve(filePath);
+  const resolvedDir = path.resolve(dirPath);
+  const rel = path.relative(resolvedDir, resolvedFile);
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+export class DownloadQueue extends EventEmitter {
+  constructor({
+    stateFile = path.resolve('data/state.json'),
+    defaultOutputDir = process.env.DEFAULT_OUTPUT_DIR
+      ? path.resolve(process.env.DEFAULT_OUTPUT_DIR)
+      : path.resolve('downloads'),
+    maxConcurrent = process.env.MAX_CONCURRENT,
+    concurrentFragments = process.env.CONCURRENT_FRAGMENTS,
+    proxyUrl = process.env.PROXY_URL || '',
+    cookiesFile = process.env.COOKIES_FILE || path.join(path.dirname(stateFile), 'cookies.txt'),
+    filenameTemplate = process.env.FILENAME_TEMPLATE || DEFAULT_FILENAME_TEMPLATE,
+    fileTtlMinutes = process.env.FILE_TTL_MINUTES,
+    postDownloadTtlMinutes = process.env.POST_DOWNLOAD_TTL_MINUTES,
+    maxStorageMb = process.env.MAX_STORAGE_MB,
+    cleanupIntervalSeconds = process.env.CLEANUP_INTERVAL_SECONDS,
+    maxHistoryJobs = process.env.MAX_HISTORY_JOBS,
+    startCleanupTimer = true,
+  } = {}) {
+    super();
+    this.stateFile = stateFile;
+    this.cookiesFile = cookiesFile ? path.resolve(cookiesFile) : '';
+
+    const safeProxy = typeof proxyUrl === 'string' && isValidProxyUrl(proxyUrl) ? proxyUrl.trim() : '';
+    this.settings = {
+      outputDir: path.resolve(defaultOutputDir),
+      filenameTemplate: sanitizeTemplate(filenameTemplate),
+      maxConcurrent: clampInt(maxConcurrent, 2, 1, 5),
+      concurrentFragments: clampConcurrentFragments(concurrentFragments),
+      proxyUrl: safeProxy,
+      fileTtlMinutes: clampInt(fileTtlMinutes, 60, 1, 24 * 60 * 7),
+      postDownloadTtlMinutes: clampInt(postDownloadTtlMinutes, 10, 1, 24 * 60),
+      maxStorageMb: clampFloat(maxStorageMb, 2048, 0.001, 1024 * 1024),
+      cleanupIntervalSeconds: clampInt(cleanupIntervalSeconds, 300, 10, 86400),
+      maxHistoryJobs: clampInt(maxHistoryJobs, 30, 1, 500),
+    };
+
+    if (maxStorageMb === undefined || process.env.MAX_STORAGE_MB === String(maxStorageMb)) {
+      this.settings.maxStorageMb = Math.max(50, this.settings.maxStorageMb);
+    }
+
+    this.jobs = [];
+    this.processes = new Map();
+    this.pendingRetryTimers = new Map();
+    this.lastEmitAt = new Map();
+    this.saveTimer = null;
+    this.cleanupTimer = null;
+    this._loadState();
+
+    if (startCleanupTimer) {
+      this.runCleanup();
+      this.cleanupTimer = setInterval(() => {
+        this.runCleanup();
+      }, this.settings.cleanupIntervalSeconds * 1000);
+      if (typeof this.cleanupTimer.unref === 'function') {
+        this.cleanupTimer.unref();
+      }
+    }
+  }
+
+  stopCleanupTimer() {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
+  }
+
+  _loadState() {
+    try {
+      if (!fs.existsSync(this.stateFile)) return;
+      const raw = fs.readFileSync(this.stateFile, 'utf8');
+      const data = JSON.parse(raw);
+
+      if (Array.isArray(data?.jobs)) {
+        const nowIso = new Date().toISOString();
+        this.jobs = data.jobs.map((job) => {
+          const logs = Array.isArray(job.logs) ? job.logs.slice(-MAX_JOB_LOGS) : [];
+          if (job.status === 'downloading' || job.status === 'processing' || job.status === 'queued') {
+            return {
+              ...job,
+              logs,
+              status: 'cancelled',
+              stage: 'Đã hủy khi khởi động lại',
+              completedAt: job.completedAt || nowIso,
+              updatedAt: nowIso,
+            };
+          }
+          return { ...job, logs };
+        });
+      }
+    } catch (err) {
+      console.warn('Could not load persisted state:', err.message);
+    }
+  }
+
+  _scheduleSave() {
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => {
+      this._saveNow();
+    }, 150);
+    if (typeof this.saveTimer.unref === 'function') {
+      this.saveTimer.unref();
+    }
+  }
+
+  _saveNow() {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    try {
+      const dir = path.dirname(this.stateFile);
+      fs.mkdirSync(dir, { recursive: true });
+      const payload = JSON.stringify({ jobs: this.jobs }, null, 2);
+      const tmp = `${this.stateFile}.tmp`;
+      fs.writeFileSync(tmp, payload, 'utf8');
+      fs.renameSync(tmp, this.stateFile);
+    } catch (err) {
+      console.error('Failed to save state:', err.message);
+    }
+  }
+
+  getState({ sessionId } = {}) {
+    const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+    const visibleJobs = sid
+      ? this.jobs.filter((j) => j.sessionId === sid).map((j) => this._serializeJob(j))
+      : [];
+    return {
+      jobs: visibleJobs,
+    };
+  }
+
+  getServerSettings() {
+    return {
+      ...this.settings,
+      cookiesEnabled: Boolean(this.getActiveCookiesPath()),
+    };
+  }
+
+  getJob(id) {
+    return this.jobs.find((j) => j.id === id) || null;
+  }
+
+  findCachedFile(cacheKey) {
+    if (!cacheKey) return null;
+    const hit = this.jobs.find(
+      (j) =>
+        j.cacheKey === cacheKey &&
+        j.status === 'completed' &&
+        j.filepath &&
+        isPathInsideDir(j.filepath, this.settings.outputDir) &&
+        fs.existsSync(j.filepath)
+    );
+    if (!hit) return null;
+    return {
+      filepath: hit.filepath,
+      totalSize: hit.totalSize || '',
+      title: hit.title,
+      thumbnail: hit.thumbnail || '',
+    };
+  }
+
+  _serializeJob(job) {
+    return {
+      id: job.id,
+      sessionId: job.sessionId || '',
+      url: job.url,
+      title: job.title,
+      thumbnail: job.thumbnail || '',
+      uploader: job.uploader || '',
+      mode: job.mode,
+      quality: job.quality,
+      container: job.container,
+      audioFormat: job.audioFormat,
+      audioQuality: job.audioQuality,
+      subtitles: job.subtitles,
+      clip: job.clip,
+      status: job.status,
+      progress: job.progress,
+      speed: job.speed,
+      eta: job.eta,
+      totalSize: job.totalSize,
+      stage: job.stage,
+      error: job.error,
+      createdAt: job.createdAt,
+      updatedAt: job.updatedAt,
+      completedAt: job.completedAt || null,
+      downloadedAt: job.downloadedAt || null,
+      fileExists: Boolean(
+        job.filepath && isPathInsideDir(job.filepath, this.settings.outputDir) && fs.existsSync(job.filepath)
+      ),
+    };
+  }
+
+  getActiveCookiesPath() {
+    if (this.cookiesFile && fs.existsSync(this.cookiesFile)) {
+      return this.cookiesFile;
+    }
+    return null;
+  }
+
+  _safeUnlink(filePath) {
+    if (!isPathInsideDir(filePath, this.settings.outputDir)) {
+      return { deleted: false, bytes: 0 };
+    }
+    try {
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) return { deleted: false, bytes: 0 };
+      fs.unlinkSync(filePath);
+      return { deleted: true, bytes: stat.size };
+    } catch {
+      return { deleted: false, bytes: 0 };
+    }
+  }
+
+  deleteJobFiles(job, { remainingJobs } = {}) {
+    let deletedFiles = 0;
+    let freedBytes = 0;
+    if (!job?.filepath || !isPathInsideDir(job.filepath, this.settings.outputDir)) {
+      return { deletedFiles, freedBytes };
+    }
+
+    const resolvedTarget = path.resolve(job.filepath);
+    const pool = Array.isArray(remainingJobs) ? remainingJobs : this.jobs;
+    const stillReferenced = pool.some(
+      (other) => other.id !== job.id && other.filepath && path.resolve(other.filepath) === resolvedTarget
+    );
+    if (stillReferenced) {
+      return { deletedFiles, freedBytes };
+    }
+
+    const mainRes = this._safeUnlink(job.filepath);
+    if (mainRes.deleted) {
+      deletedFiles += 1;
+      freedBytes += mainRes.bytes;
+    }
+
+    // Companion subtitle files only when removing a video job
+    if (job.mode === 'video') {
+      const dir = path.dirname(job.filepath);
+      const baseName = path.basename(job.filepath, path.extname(job.filepath));
+      if (baseName && fs.existsSync(dir)) {
+        try {
+          for (const entry of fs.readdirSync(dir)) {
+            const ext = path.extname(entry).toLowerCase();
+            if (!COMPANION_SUB_EXTS.has(ext)) continue;
+            if (entry === `${baseName}${ext}` || entry.startsWith(`${baseName}.`)) {
+              const subPath = path.resolve(dir, entry);
+              const subReferenced = pool.some(
+                (other) => other.id !== job.id && other.filepath && path.resolve(other.filepath) === subPath
+              );
+              if (subReferenced) continue;
+              const subRes = this._safeUnlink(subPath);
+              if (subRes.deleted) {
+                deletedFiles += 1;
+                freedBytes += subRes.bytes;
+              }
+            }
+          }
+        } catch {
+          // Ignore directory scan errors
+        }
+      }
+    }
+
+    return { deletedFiles, freedBytes };
+  }
+
+  markDownloaded(id) {
+    const job = this.getJob(id);
+    if (!job) return null;
+    if (!job.downloadedAt) {
+      this._updateJob(job, { downloadedAt: new Date().toISOString() });
+    }
+    return this._serializeJob(job);
+  }
+
+  runCleanup({ now = Date.now() } = {}) {
+    const fileTtlMs = this.settings.fileTtlMinutes * 60 * 1000;
+    const postDownloadTtlMs = this.settings.postDownloadTtlMinutes * 60 * 1000;
+    const maxStorageBytes = this.settings.maxStorageMb * 1024 * 1024;
+    const partialMaxAgeMs = Math.min(fileTtlMs, 30 * 60 * 1000);
+
+    let removedJobs = 0;
+    let deletedFiles = 0;
+    let freedBytes = 0;
+    const removedMeta = [];
+
+    const evictJob = (job, poolAfterRemoval) => {
+      const res = this.deleteJobFiles(job, { remainingJobs: poolAfterRemoval });
+      deletedFiles += res.deletedFiles;
+      freedBytes += res.freedBytes;
+      this.lastEmitAt.delete(job.id);
+      removedMeta.push({ id: job.id, sessionId: job.sessionId || '' });
+      removedJobs += 1;
+    };
+
+    const getTimestamp = (job) => {
+      const parsed = Date.parse(job.completedAt || job.updatedAt || job.createdAt || '');
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+
+    // Step 1: TTL expiry
+    const toExpire = [];
+    const keptAfterTtl = [];
+    for (const job of this.jobs) {
+      if (!FINISHED_STATUSES.has(job.status)) {
+        keptAfterTtl.push(job);
+        continue;
+      }
+
+      const downloadedMs = job.downloadedAt ? Date.parse(job.downloadedAt) : Number.NaN;
+      const isExpired = Number.isFinite(downloadedMs)
+        ? now - downloadedMs >= postDownloadTtlMs
+        : now - getTimestamp(job) >= fileTtlMs;
+
+      if (isExpired) toExpire.push(job);
+      else keptAfterTtl.push(job);
+    }
+    this.jobs = keptAfterTtl;
+    for (const job of toExpire) {
+      evictJob(job, this.jobs);
+    }
+
+    // Step 2: Max finished history count
+    const finishedJobs = this.jobs.filter((j) => FINISHED_STATUSES.has(j.status));
+    if (finishedJobs.length > this.settings.maxHistoryJobs) {
+      const sortedOldest = [...finishedJobs].sort((a, b) => getTimestamp(a) - getTimestamp(b));
+      const excessCount = finishedJobs.length - this.settings.maxHistoryJobs;
+      const excessIds = new Set(sortedOldest.slice(0, excessCount).map((j) => j.id));
+      const evicted = this.jobs.filter((j) => excessIds.has(j.id));
+      this.jobs = this.jobs.filter((j) => !excessIds.has(j.id));
+      for (const job of evicted) {
+        evictJob(job, this.jobs);
+      }
+    }
+
+    // Step 3: Disk quota LRU (deduplicate by filepath so shared cached files are counted once)
+    const fileSizeByPath = new Map();
+    const quotaCandidates = [];
+    for (const job of this.jobs) {
+      if (!FINISHED_STATUSES.has(job.status) || !job.filepath) continue;
+      if (!isPathInsideDir(job.filepath, this.settings.outputDir)) continue;
+      const resolved = path.resolve(job.filepath);
+      let size = fileSizeByPath.get(resolved);
+      if (size === undefined) {
+        try {
+          const stat = fs.statSync(resolved);
+          if (!stat.isFile()) continue;
+          size = stat.size;
+          fileSizeByPath.set(resolved, size);
+        } catch {
+          continue;
+        }
+      }
+      quotaCandidates.push({
+        job,
+        resolved,
+        size,
+        priority: job.downloadedAt ? 0 : 1,
+        ts: job.downloadedAt ? Date.parse(job.downloadedAt) || getTimestamp(job) : getTimestamp(job),
+      });
+    }
+
+    let totalBytes = 0;
+    for (const sz of fileSizeByPath.values()) totalBytes += sz;
+
+    if (totalBytes > maxStorageBytes) {
+      quotaCandidates.sort((a, b) => a.priority - b.priority || a.ts - b.ts);
+      for (const candidate of quotaCandidates) {
+        if (totalBytes <= maxStorageBytes) break;
+        const stillExists = this.jobs.some((j) => j.id === candidate.job.id);
+        if (!stillExists) continue;
+        this.jobs = this.jobs.filter((j) => j.id !== candidate.job.id);
+        const before = fileSizeByPath.has(candidate.resolved);
+        evictJob(candidate.job, this.jobs);
+        if (before && !fs.existsSync(candidate.resolved)) {
+          totalBytes -= candidate.size;
+          fileSizeByPath.delete(candidate.resolved);
+        }
+      }
+    }
+
+    // Step 4: Sweep orphan files and stale .part / .ytdl / .temp files
+    const referencedFiles = new Set();
+    const activeHasJobs = this.jobs.some((j) => !FINISHED_STATUSES.has(j.status));
+    for (const job of this.jobs) {
+      if (job.filepath && isPathInsideDir(job.filepath, this.settings.outputDir)) {
+        referencedFiles.add(path.resolve(job.filepath));
+      }
+    }
+
+    if (fs.existsSync(this.settings.outputDir)) {
+      try {
+        for (const entry of fs.readdirSync(this.settings.outputDir)) {
+          const fullPath = path.resolve(this.settings.outputDir, entry);
+          if (referencedFiles.has(fullPath)) continue;
+
+          let stat;
+          try {
+            stat = fs.statSync(fullPath);
+          } catch {
+            continue;
+          }
+          if (!stat.isFile()) continue;
+
+          const ext = path.extname(entry).toLowerCase();
+          const ageMs = now - stat.mtimeMs;
+          const isPartial = PARTIAL_FILE_EXTS.has(ext) || entry.endsWith('.part-Frag');
+
+          if (isPartial && !activeHasJobs && ageMs >= partialMaxAgeMs) {
+            const res = this._safeUnlink(fullPath);
+            if (res.deleted) {
+              deletedFiles += 1;
+              freedBytes += res.bytes;
+            }
+          } else if (ageMs >= fileTtlMs) {
+            const res = this._safeUnlink(fullPath);
+            if (res.deleted) {
+              deletedFiles += 1;
+              freedBytes += res.bytes;
+            }
+          }
+        }
+      } catch {
+        // Ignore directory scan errors
+      }
+    }
+
+    if (removedMeta.length > 0) {
+      this._scheduleSave();
+      for (const info of removedMeta) {
+        this.emit('job:removed', info);
+      }
+    }
+
+    return { removedJobs, deletedFiles, freedBytes };
+  }
+
+  appendLog(job, line) {
+    if (typeof line !== 'string') return;
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    if (!Array.isArray(job.logs)) job.logs = [];
+    job.logs.push(trimmed);
+    if (job.logs.length > MAX_JOB_LOGS) {
+      job.logs.splice(0, job.logs.length - MAX_JOB_LOGS);
+    }
+  }
+
+  enqueue(input, { autoStart = true } = {}) {
+    if (!input || !isValidHttpUrl(input.url)) {
+      throw new Error('Đường dẫn không hợp lệ. Vui lòng dán link bắt đầu bằng http:// hoặc https://');
+    }
+
+    const clipStart = typeof input.clip?.start === 'string' ? input.clip.start.trim() : '';
+    const clipEnd = typeof input.clip?.end === 'string' ? input.clip.end.trim() : '';
+    if (clipStart || clipEnd) {
+      normalizeTimeRange(clipStart, clipEnd);
+    }
+
+    const mode = ['video', 'audio', 'subtitle'].includes(input.mode) ? input.mode : 'video';
+    const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
+    const now = new Date().toISOString();
+
+    const normalizedAudioFmt = ['mp3', 'm4a'].includes(
+      String(input.audioFormat || input.container || '').toLowerCase()
+    )
+      ? String(input.audioFormat || input.container).toLowerCase()
+      : 'mp3';
+
+    const jobSpec = {
+      url: input.url.trim(),
+      mode,
+      quality: mode === 'video' ? (input.quality ? String(input.quality).trim() : '1080') : 'best',
+      container: mode === 'audio' ? normalizedAudioFmt : mode === 'subtitle' ? 'srt' : 'mp4',
+      audioFormat: normalizedAudioFmt,
+      audioQuality:
+        typeof input.audioQuality === 'string' && input.audioQuality.trim() ? input.audioQuality.trim() : '0',
+      subtitles: {
+        enabled: mode === 'subtitle' || (Boolean(input.subtitles?.enabled) && mode === 'video'),
+        includeAuto: mode === 'video' ? Boolean(input.subtitles?.includeAuto) : false,
+        embed: mode === 'video' ? Boolean(input.subtitles?.enabled) : false,
+        isAuto: mode === 'subtitle' ? Boolean(input.subtitles?.isAuto) : false,
+        langs:
+          typeof input.subtitles?.langs === 'string' && input.subtitles.langs.trim()
+            ? input.subtitles.langs.trim()
+            : 'vi,en',
+      },
+      clip: {
+        start: mode === 'subtitle' ? '' : clipStart,
+        end: mode === 'subtitle' ? '' : clipEnd,
+      },
+    };
+
+    const cacheKey = buildCacheKey(jobSpec);
+    const cached = this.findCachedFile(cacheKey);
+
+    const job = {
+      id: crypto.randomUUID(),
+      sessionId,
+      cacheKey,
+      ...jobSpec,
+      title:
+        typeof input.title === 'string' && input.title.trim()
+          ? input.title.trim()
+          : cached?.title || input.url.trim(),
+      thumbnail:
+        typeof input.thumbnail === 'string' && input.thumbnail ? input.thumbnail : cached?.thumbnail || '',
+      uploader: typeof input.uploader === 'string' ? input.uploader : '',
+      formatId: '',
+      playlistMode: 'single',
+      playlistItems: '',
+      outputDir: this.settings.outputDir,
+      filenameTemplate: this.settings.filenameTemplate,
+      status: cached ? 'completed' : 'queued',
+      progress: cached ? 100 : 0,
+      speed: '',
+      eta: '',
+      totalSize: cached?.totalSize || '',
+      stage: cached ? 'Hoàn thành' : 'Đang chuẩn bị...',
+      filepath: cached?.filepath || null,
+      error: null,
+      fromCache: Boolean(cached),
+      logs: [],
+      createdAt: now,
+      updatedAt: now,
+      completedAt: cached ? now : null,
+      downloadedAt: null,
+    };
+
+    this.jobs.unshift(job);
+    this._scheduleSave();
+    const serialized = this._serializeJob(job);
+    this.emit('job:added', serialized);
+
+    if (!cached && autoStart) {
+      this._processNext();
+    }
+    return serialized;
+  }
+
+  enqueueBatch(items, { autoStart = true } = {}) {
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new Error('Vui lòng nhập ít nhất 1 đường dẫn.');
+    }
+    const added = [];
+    for (const item of items) {
+      added.push(this.enqueue(item, { autoStart: false }));
+    }
+    if (autoStart) {
+      this._processNext();
+    }
+    return added;
+  }
+
+  _updateJob(job, patch, { throttle = false } = {}) {
+    Object.assign(job, patch, { updatedAt: new Date().toISOString() });
+    this._scheduleSave();
+
+    const now = Date.now();
+    if (throttle) {
+      const last = this.lastEmitAt.get(job.id) || 0;
+      if (now - last < PROGRESS_THROTTLE_MS) {
+        return;
+      }
+    }
+    this.lastEmitAt.set(job.id, now);
+    this.emit('job:updated', this._serializeJob(job));
+  }
+
+  _processNext() {
+    while (this.processes.size < this.settings.maxConcurrent) {
+      const next = [...this.jobs].reverse().find((j) => j.status === 'queued');
+      if (!next) break;
+      this._startJob(next);
+    }
+  }
+
+  _clearRetryTimer(id) {
+    const timer = this.pendingRetryTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      this.pendingRetryTimers.delete(id);
+    }
+  }
+
+  async _tryDirectSubtitleDownload(job) {
+    const lang =
+      String(job.subtitles?.langs || 'vi')
+        .split(',')
+        .map((l) => l.trim())
+        .filter(Boolean)[0] || 'vi';
+    const isAuto = Boolean(job.subtitles?.isAuto);
+    const cached = getCachedSubtitleUrls(job.url, lang, isAuto);
+    if (!cached || (!cached.vttUrl && !cached.json3Url)) {
+      return { ok: false, status: 0 };
+    }
+
+    const candidates = [];
+    if (cached.vttUrl) candidates.push({ type: 'vtt', url: cached.vttUrl });
+    if (cached.json3Url) candidates.push({ type: 'json3', url: cached.json3Url });
+
+    let lastStatus = 0;
+    for (const candidate of candidates) {
+      try {
+        const res = await fetch(candidate.url, {
+          headers: { 'User-Agent': BROWSER_USER_AGENT },
+          signal: AbortSignal.timeout(15000),
+        });
+        lastStatus = res.status;
+        if (!res.ok) continue;
+
+        let srt = '';
+        if (candidate.type === 'vtt') {
+          srt = vttToSrt(await res.text());
+        } else {
+          srt = json3ToSrt(await res.json());
+        }
+        if (!srt.trim()) continue;
+
+        fs.mkdirSync(this.settings.outputDir, { recursive: true });
+        const safeBase = sanitizeFilenameBase(cached.title || job.title);
+        const suffix = cached.id ? ` [${cached.id}]` : '';
+        const safeLang = lang.replace(/[^a-zA-Z0-9_-]/g, '');
+        const filepath = path.join(this.settings.outputDir, `${safeBase}${suffix}.${safeLang}.srt`);
+        fs.writeFileSync(filepath, srt, 'utf8');
+        this.appendLog(job, `[direct-sub] Downloaded ${candidate.type} subtitle directly -> ${filepath}`);
+        return { ok: true, filepath, bytes: Buffer.byteLength(srt, 'utf8') };
+      } catch (err) {
+        this.appendLog(job, `[direct-sub] ${candidate.type} fetch failed: ${err.message}`);
+      }
+    }
+
+    return { ok: false, status: lastStatus };
+  }
+
+  _startJob(job, { fallbackStage = 0, skipDirectSubtitle = false } = {}) {
+    if (job.mode === 'subtitle' && fallbackStage === 0 && !skipDirectSubtitle) {
+      this._updateJob(job, {
+        status: 'downloading',
+        progress: 20,
+        speed: '',
+        eta: '',
+        stage: 'Đang tải phụ đề...',
+        error: null,
+        completedAt: null,
+        downloadedAt: null,
+        fromCache: false,
+      });
+
+      this._tryDirectSubtitleDownload(job).then((res) => {
+        if (job.status === 'cancelled') return;
+        if (res.ok) {
+          job.filepath = res.filepath;
+          job.totalSize = `${(res.bytes / 1024).toFixed(1)} KiB`;
+          this._updateJob(job, {
+            status: 'completed',
+            progress: 100,
+            speed: '',
+            eta: '',
+            stage: 'Hoàn thành',
+            error: null,
+            completedAt: new Date().toISOString(),
+          });
+          setImmediate(() => this.runCleanup());
+          this._processNext();
+          return;
+        }
+
+        if (res.status === 429) {
+          this.appendLog(
+            job,
+            `[retry] Direct subtitle returned 429, waiting ${RATE_LIMIT_429_DELAY_MS}ms before yt-dlp fallback`
+          );
+          this._updateJob(job, { stage: 'Đang thử lại...' });
+          const timer = setTimeout(() => {
+            this.pendingRetryTimers.delete(job.id);
+            if (job.status === 'cancelled') return;
+            this._startJob(job, { fallbackStage: 0, skipDirectSubtitle: true });
+          }, RATE_LIMIT_429_DELAY_MS);
+          if (typeof timer.unref === 'function') timer.unref();
+          this.pendingRetryTimers.set(job.id, timer);
+          return;
+        }
+
+        this._startJob(job, { fallbackStage: 0, skipDirectSubtitle: true });
+      });
+      return;
+    }
+
+    const { ytDlpPath, ffmpegPath } = getBinaryPaths();
+    if (!ytDlpPath) {
+      this._updateJob(job, {
+        status: 'error',
+        error: 'Hệ thống đang thiếu công cụ xử lý video. Vui lòng thử lại sau.',
+        stage: 'Tạm gián đoạn',
+        completedAt: new Date().toISOString(),
+      });
+      return;
+    }
+
+    try {
+      fs.mkdirSync(this.settings.outputDir, { recursive: true });
+    } catch {
+      this._updateJob(job, {
+        status: 'error',
+        error: 'Không thể lưu file trên máy chủ lúc này. Vui lòng thử lại sau.',
+        stage: 'Tải thất bại',
+        completedAt: new Date().toISOString(),
+      });
+      return;
+    }
+
+    let args;
+    try {
+      args = buildDownloadArgs(
+        {
+          ...job,
+          outputDir: this.settings.outputDir,
+          filenameTemplate: this.settings.filenameTemplate,
+        },
+        {
+          ffmpegPath,
+          cookiesPath: this.getActiveCookiesPath(),
+          proxyUrl: this.settings.proxyUrl,
+          concurrentFragments: this.settings.concurrentFragments,
+          fallbackStage: job.mode === 'subtitle' ? 0 : fallbackStage,
+          fallbackSubtitle: fallbackStage >= 1 && job.mode === 'subtitle',
+        }
+      );
+    } catch (err) {
+      this._updateJob(job, {
+        status: 'error',
+        error: formatFriendlyError(err.message),
+        stage: 'Tải thất bại',
+        completedAt: new Date().toISOString(),
+      });
+      return;
+    }
+
+    if (fallbackStage === 0 && !skipDirectSubtitle) {
+      job.logs = [];
+    } else if (fallbackStage >= 1) {
+      const clientLabel = YOUTUBE_FALLBACK_CLIENTS[fallbackStage - 1] || YOUTUBE_FALLBACK_CLIENTS[0];
+      this.appendLog(
+        job,
+        job.mode === 'subtitle'
+          ? '[retry] Retrying subtitle with --sleep-subtitles 3 + IPv4'
+          : `[retry] Stage ${fallbackStage}: retrying with client (${clientLabel}) + --rm-cache-dir + IPv4`
+      );
+    }
+    this.lastEmitAt.delete(job.id);
+    this._updateJob(job, {
+      status: 'downloading',
+      progress: fallbackStage >= 1 ? job.progress : 0,
+      speed: '',
+      eta: '',
+      stage:
+        fallbackStage >= 1
+          ? 'Đang thử nguồn dự phòng...'
+          : job.mode === 'subtitle'
+            ? 'Đang tải phụ đề...'
+            : 'Đang kết nối...',
+      error: null,
+      completedAt: null,
+      downloadedAt: null,
+      fromCache: false,
+    });
+
+    const isUnix = process.platform !== 'win32';
+    const child = spawn(ytDlpPath, args, {
+      detached: isUnix,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    this.processes.set(job.id, child);
+    const stderrLines = [];
+
+    const handleLine = (line, isStderr = false) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+
+      if (!trimmed.startsWith('PROGRESS|')) {
+        this.appendLog(job, isStderr ? `[stderr] ${trimmed}` : trimmed);
+      }
+
+      const parsed = parseProgressLine(trimmed);
+      if (!parsed) return;
+
+      if (parsed.type === 'progress') {
+        const patch = {
+          status: 'downloading',
+          stage: 'Đang tải...',
+        };
+        if (parsed.percent !== null) patch.progress = parsed.percent;
+        if (parsed.speed) patch.speed = parsed.speed;
+        if (parsed.eta) patch.eta = parsed.eta;
+        if (parsed.totalSize) patch.totalSize = parsed.totalSize;
+        this._updateJob(job, patch, { throttle: true });
+      } else if (parsed.type === 'filepath') {
+        job.filepath = parsed.filepath;
+        this._scheduleSave();
+      } else if (parsed.type === 'subtitle_path') {
+        job.filepath = path.resolve(this.settings.outputDir, path.basename(parsed.filepath));
+        if (fs.existsSync(parsed.filepath)) {
+          job.filepath = path.resolve(parsed.filepath);
+        }
+        this._scheduleSave();
+      } else if (parsed.type === 'stage') {
+        this._updateJob(job, { status: 'processing', stage: 'Đang hoàn tất file...' });
+      }
+    };
+
+    const rlOut = readline.createInterface({ input: child.stdout });
+    rlOut.on('line', (line) => handleLine(line, false));
+
+    const rlErr = readline.createInterface({ input: child.stderr });
+    rlErr.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      stderrLines.push(trimmed);
+      if (stderrLines.length > 30) stderrLines.shift();
+      handleLine(trimmed, true);
+    });
+
+    child.on('error', (err) => {
+      this.processes.delete(job.id);
+      this.lastEmitAt.delete(job.id);
+      if (job.status !== 'cancelled') {
+        this.appendLog(job, `[error] ${err.message}`);
+        this._updateJob(job, {
+          status: 'error',
+          error: formatFriendlyError(err.message),
+          stage: 'Tải thất bại',
+          completedAt: new Date().toISOString(),
+        });
+      }
+      this._processNext();
+    });
+
+    child.on('close', (code, signal) => {
+      this.processes.delete(job.id);
+      this.lastEmitAt.delete(job.id);
+      if (job.status === 'cancelled') {
+        this._processNext();
+        return;
+      }
+
+      if (code === 0) {
+        if (job.mode === 'subtitle' && job.filepath) {
+          const ext = path.extname(job.filepath).toLowerCase();
+          if (ext !== '.srt') {
+            const srtPath = job.filepath.slice(0, -ext.length) + '.srt';
+            if (fs.existsSync(srtPath)) {
+              job.filepath = srtPath;
+            }
+          }
+        }
+        this._updateJob(job, {
+          status: 'completed',
+          progress: 100,
+          speed: '',
+          eta: '',
+          stage: 'Sẵn sàng lưu về máy',
+          error: null,
+          completedAt: new Date().toISOString(),
+        });
+      } else {
+        const rawError =
+          stderrLines.filter((l) => l.includes('ERROR:')).pop() ||
+          stderrLines.at(-1) ||
+          `Process exited with ${code ?? signal}`;
+
+        const maxStage = job.mode === 'subtitle' ? 1 : YOUTUBE_FALLBACK_CLIENTS.length;
+        if (fallbackStage < maxStage && isYouTubeUrl(job.url) && isRetryableRateLimitError(rawError)) {
+          const is429 =
+            rawError.toLowerCase().includes('429') || rawError.toLowerCase().includes('too many requests');
+          const delayMs = is429 ? RATE_LIMIT_429_DELAY_MS : RATE_LIMIT_403_DELAY_MS;
+          const nextStage = fallbackStage + 1;
+
+          this._updateJob(job, { stage: 'Đang thử nguồn dự phòng...' });
+          const timer = setTimeout(() => {
+            this.pendingRetryTimers.delete(job.id);
+            if (job.status === 'cancelled') return;
+            this._startJob(job, { fallbackStage: nextStage, skipDirectSubtitle: true });
+          }, delayMs);
+          if (typeof timer.unref === 'function') timer.unref();
+          this.pendingRetryTimers.set(job.id, timer);
+          return;
+        }
+
+        this._updateJob(job, {
+          status: 'error',
+          speed: '',
+          eta: '',
+          stage: 'Tải thất bại',
+          error: formatFriendlyError(rawError),
+          completedAt: new Date().toISOString(),
+        });
+      }
+
+      setImmediate(() => this.runCleanup());
+      this._processNext();
+    });
+  }
+
+  _killProcess(child) {
+    if (!child || child.killed) return;
+    const isUnix = process.platform !== 'win32';
+    try {
+      if (isUnix && child.pid) {
+        process.kill(-child.pid, 'SIGTERM');
+      } else {
+        child.kill('SIGTERM');
+      }
+    } catch {
+      // Ignore if process already exited
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        if (isUnix && child.pid) {
+          process.kill(-child.pid, 'SIGKILL');
+        } else {
+          child.kill('SIGKILL');
+        }
+      } catch {
+        // Already exited
+      }
+    }, 2500);
+    if (typeof timer.unref === 'function') timer.unref();
+  }
+
+  cancel(id) {
+    const job = this.getJob(id);
+    if (!job) return null;
+
+    if (FINISHED_STATUSES.has(job.status)) {
+      return this._serializeJob(job);
+    }
+
+    this._clearRetryTimer(id);
+    const child = this.processes.get(id);
+    this._updateJob(job, {
+      status: 'cancelled',
+      speed: '',
+      eta: '',
+      stage: 'Đã hủy',
+      completedAt: new Date().toISOString(),
+    });
+
+    if (child) {
+      this._killProcess(child);
+    }
+    this._processNext();
+    return this._serializeJob(job);
+  }
+
+  retry(id) {
+    const job = this.getJob(id);
+    if (!job) return null;
+    if (job.status === 'downloading' || job.status === 'processing' || job.status === 'queued') {
+      return this._serializeJob(job);
+    }
+
+    job.logs = [];
+    this._updateJob(job, {
+      status: 'queued',
+      progress: 0,
+      speed: '',
+      eta: '',
+      error: null,
+      stage: 'Đang chuẩn bị tải lại...',
+      completedAt: null,
+      downloadedAt: null,
+      fromCache: false,
+    });
+    this._processNext();
+    return this._serializeJob(job);
+  }
+
+  remove(id) {
+    const index = this.jobs.findIndex((j) => j.id === id);
+    if (index === -1) return false;
+
+    const job = this.jobs[index];
+    this._clearRetryTimer(id);
+    const child = this.processes.get(id);
+    if (child) {
+      this._killProcess(child);
+      this.processes.delete(id);
+    }
+
+    this.jobs.splice(index, 1);
+    this.deleteJobFiles(job, { remainingJobs: this.jobs });
+    this.lastEmitAt.delete(id);
+    this._scheduleSave();
+    this.emit('job:removed', { id, sessionId: job.sessionId || '' });
+    this._processNext();
+    return true;
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "name": "file-downloader",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Hybrid Cloudflare Workers + Docker Media Engine video & audio downloader powered by Hono, yt-dlp, and ffmpeg",
+  "scripts": {
+    "setup": "node scripts/ensure-binaries.mjs",
+    "start": "node src/server.mjs",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "node --test test/*.test.mjs",
+    "test:coverage": "node --test --experimental-test-coverage test/*.test.mjs",
+    "check": "npm run lint && npm run format:check && npm test"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.14.0",
+    "ffmpeg-static": "^5.2.0",
+    "hono": "^4.7.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.22.0",
+    "eslint": "^9.22.0",
+    "globals": "^16.0.0",
+    "prettier": "^3.5.3"
+  }
+}
