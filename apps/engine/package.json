@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@hono/node-server": "^1.14.0",
+    "@mediasave/logger": "workspace:*",
     "ffmpeg-static": "^5.2.0",
     "hono": "^4.7.0"
   }

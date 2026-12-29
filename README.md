@@ -4,10 +4,15 @@ Công cụ web tối giản, hướng tới người dùng cuối để tải **
 
 ## Cấu trúc Monorepo (`pnpm workspaces`)
 
-Dự án gồm **2 app hoàn toàn độc lập** (không gọi chéo file nhau):
+Dự án gồm **2 app độc lập** và **1 package dùng chung** (`@mediasave/logger`):
 
 ```text
 .
+├── packages/
+│   └── logger/          # @mediasave/logger — Structured logger dùng chung (Node.js & Workers)
+│       ├── package.json
+│       ├── src/index.ts
+│       └── test/logger.test.ts
 ├── apps/
 │   ├── web/             # @mediasave/web — Frontend (public/) + Edge Proxy (Cloudflare Workers)
 │   │   ├── Dockerfile   # Chỉ dùng để chạy thử FE/Worker trong Docker local
@@ -84,6 +89,19 @@ Deploy **trực tiếp từ source**, **không dùng Docker**:
    pnpm deploy:web
    ```
    *(Hoặc kết nối Cloudflare Git Integration với root directory là `apps/web`.)*
+
+## Logging & Debug
+
+Cả `@mediasave/engine` và `@mediasave/web` đều dùng chung package [`@mediasave/logger`](packages/logger/) (không phụ thuộc thư viện ngoài, tương thích cả Node.js và Cloudflare Workers):
+
+- **`LOG_LEVEL`**: `debug` | `info` *(mặc định)* | `warn` | `error` | `silent`
+- **`LOG_FORMAT`**:
+  - `engine`: mặc định `pretty` khi dev (có màu khi chạy TTY) và `json` (NDJSON) khi `NODE_ENV=production`.
+  - `web`: mặc định `json` (tương thích Cloudflare Workers Logs), có thể đặt `pretty` khi chạy local.
+- **Truy vết request & job**:
+  - Mỗi request đi qua `web` → `engine` đều mang header `X-Request-Id` (đồng thời trả về trên response header) để dễ đối chiếu log giữa gateway và engine.
+  - Các log tải media đều gắn `jobId`; đặt `LOG_LEVEL=debug` để xem câu lệnh `yt-dlp` (đã ẩn thông tin nhạy cảm) và chi tiết stderr/đường dẫn file.
+- **Bảo mật**: tự động che `token`, `password`, `secret`, `authorization`, `cookie`, thông tin đăng nhập trong `--proxy` URL và query params nhạy cảm.
 
 ## Kiểm tra chất lượng code
 

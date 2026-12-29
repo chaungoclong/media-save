@@ -7,6 +7,7 @@ export default [
     ignores: [
       '**/node_modules/**',
       '**/dist/**',
+      '**/dist-test/**',
       'bin/**',
       'data/**',
       'downloads/**',
@@ -26,6 +27,7 @@ export default [
       'apps/engine/scripts/**/*.ts',
       'apps/engine/test/**/*.ts',
       'apps/web/test/**/*.ts',
+      'packages/logger/test/**/*.ts',
     ],
     languageOptions: {
       ecmaVersion: 2024,
@@ -41,6 +43,24 @@ export default [
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
       'no-unused-vars': 'off',
       'no-control-regex': 'off',
+    },
+  },
+  {
+    files: ['packages/logger/src/**/*.ts'],
+    languageOptions: {
+      ecmaVersion: 2024,
+      sourceType: 'module',
+      globals: {
+        console: 'readonly',
+        URL: 'readonly',
+      },
+    },
+    rules: {
+      eqeqeq: ['error', 'always'],
+      'no-var': 'error',
+      'prefer-const': 'error',
+      '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
+      'no-unused-vars': 'off',
     },
   },
   {

@@ -8,12 +8,14 @@ RUN corepack enable
 WORKDIR /app
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY packages/logger/package.json packages/logger/tsconfig.json ./packages/logger/
 COPY apps/engine/package.json apps/engine/tsconfig.json ./apps/engine/
 RUN pnpm install --filter @mediasave/engine... --frozen-lockfile
 
+COPY packages/logger/src/ ./packages/logger/src/
 COPY apps/engine/src/ ./apps/engine/src/
 COPY apps/engine/scripts/ ./apps/engine/scripts/
-RUN pnpm --filter @mediasave/engine build
+RUN pnpm --filter @mediasave/engine... build
 
 FROM node:22-slim
 
@@ -37,9 +39,11 @@ RUN ARCH="$(dpkg --print-architecture)" \
   && chmod 0755 /app/bin/yt-dlp
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY packages/logger/package.json ./packages/logger/
 COPY apps/engine/package.json ./apps/engine/
 RUN pnpm install --filter @mediasave/engine... --prod --frozen-lockfile --ignore-scripts
 
+COPY --from=builder /app/packages/logger/dist ./packages/logger/dist
 COPY --from=builder /app/apps/engine/dist ./apps/engine/dist
 
 RUN mkdir -p /app/downloads /app/data

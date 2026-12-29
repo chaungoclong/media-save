@@ -132,3 +132,21 @@ test('Bearer auth protects /api/* while keeping /api/health open', async () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('X-Request-Id is generated when absent and echoed when provided', async () => {
+  const { tmpDir, queue } = makeTempQueue();
+  try {
+    const app = createApp({ queue, engineToken: '' });
+
+    const rGenerated = await app.request('/api/health');
+    const generatedId = rGenerated.headers.get('X-Request-Id');
+    assert.ok(generatedId && generatedId.length > 0);
+
+    const rEchoed = await app.request('/api/health', {
+      headers: { 'X-Request-Id': 'trace-abc-123' },
+    });
+    assert.equal(rEchoed.headers.get('X-Request-Id'), 'trace-abc-123');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

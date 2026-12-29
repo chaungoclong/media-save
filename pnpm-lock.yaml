@@ -35,6 +35,9 @@ importers:
       '@hono/node-server':
         specifier: ^1.14.0
         version: 1.19.20(hono@4.13.28)
+      '@mediasave/logger':
+        specifier: workspace:*
+        version: link:../../packages/logger
       ffmpeg-static:
         specifier: ^5.2.0
         version: 5.3.0
@@ -44,9 +47,14 @@ importers:
 
   apps/web:
     dependencies:
+      '@mediasave/logger':
+        specifier: workspace:*
+        version: link:../../packages/logger
       hono:
         specifier: ^4.7.0
         version: 4.13.28
+
+  packages/logger: {}
 
 packages:
 

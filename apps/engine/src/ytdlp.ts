@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { getBinaryPaths } from '../scripts/ensure-binaries.js';
+import { logger, sanitizeArgs, sanitizeUrl, serializeError } from './logger.js';
 import type {
   BinaryStatus,
   BuildDownloadArgsOptions,
@@ -17,6 +18,7 @@ import type {
 } from './types.js';
 
 const execFileAsync = promisify(execFile);
+const log = logger.child({ module: 'ytdlp' });
 
 export const DEFAULT_FILENAME_TEMPLATE = '%(title).120B [%(id)s].%(ext)s';
 
@@ -1046,13 +1048,22 @@ export async function inspectUrl(
   const safeProxy = proxyUrl && isValidProxyUrl(proxyUrl) ? proxyUrl.trim() : '';
   const hasCookies = Boolean(cookiesPath);
   const cacheKey = `${trimmedUrl}|${safeProxy}|${hasCookies}`;
+  const startedAt = Date.now();
 
   if (!bypassCache) {
     const hit = inspectCache.get(cacheKey);
     if (hit) {
+      log.debug('Inspect cache hit', { url: sanitizeUrl(trimmedUrl), isPlaylist: hit.isPlaylist });
       return { ...hit, cached: true };
     }
   }
+
+  log.info('Inspecting URL', {
+    url: sanitizeUrl(trimmedUrl),
+    bypassCache,
+    hasProxy: Boolean(safeProxy),
+    hasCookies,
+  });
 
   const { ytDlpPath } = getBinaryPaths();
   if (!ytDlpPath) {
@@ -1074,41 +1085,63 @@ export async function inspectUrl(
   if (safeProxy) extraArgs.push('--proxy', safeProxy);
   if (hasCookies) extraArgs.push('--cookies', cookiesPath);
 
-  const flatResult = await execFileAsync(
-    ytDlpPath,
-    ['--dump-single-json', '--no-warnings', '--flat-playlist', ...extraArgs, trimmedUrl],
-    { maxBuffer: 25 * 1024 * 1024, timeout: 60000 }
-  );
+  try {
+    const flatArgs = ['--dump-single-json', '--no-warnings', '--flat-playlist', ...extraArgs, trimmedUrl];
+    log.debug('Spawning yt-dlp inspect (flat)', { bin: ytDlpPath, args: sanitizeArgs(flatArgs) });
 
-  const parsed = JSON.parse(flatResult.stdout) as RawYtDlpInfo;
-  let result: InspectResult;
+    const flatResult = await execFileAsync(ytDlpPath, flatArgs, {
+      maxBuffer: 25 * 1024 * 1024,
+      timeout: 60000,
+    });
 
-  if (parsed._type === 'playlist' && Array.isArray(parsed.entries) && parsed.entries.length > 0) {
-    const entries = parsed.entries.filter(Boolean).map(formatPlaylistEntry);
-    const playlist: InspectPlaylistResult = {
-      isPlaylist: true,
-      id: parsed.id || '',
-      title: parsed.title || 'Playlist',
-      uploader: parsed.uploader || parsed.channel || '',
-      extractor: parsed.extractor_key || parsed.extractor || '',
-      webpageUrl: parsed.webpage_url || trimmedUrl,
-      count: entries.length,
-      entries,
-    };
-    result = playlist;
-  } else if (Array.isArray(parsed.formats) && parsed.formats.length > 0) {
-    result = formatSingleMetadata(parsed, trimmedUrl);
-  } else {
-    const fullResult = await execFileAsync(
-      ytDlpPath,
-      ['--dump-single-json', '--no-warnings', '--no-playlist', ...extraArgs, trimmedUrl],
-      { maxBuffer: 25 * 1024 * 1024, timeout: 60000 }
-    );
-    result = formatSingleMetadata(JSON.parse(fullResult.stdout) as RawYtDlpInfo, trimmedUrl);
+    const parsed = JSON.parse(flatResult.stdout) as RawYtDlpInfo;
+    let result: InspectResult;
+
+    if (parsed._type === 'playlist' && Array.isArray(parsed.entries) && parsed.entries.length > 0) {
+      const entries = parsed.entries.filter(Boolean).map(formatPlaylistEntry);
+      const playlist: InspectPlaylistResult = {
+        isPlaylist: true,
+        id: parsed.id || '',
+        title: parsed.title || 'Playlist',
+        uploader: parsed.uploader || parsed.channel || '',
+        extractor: parsed.extractor_key || parsed.extractor || '',
+        webpageUrl: parsed.webpage_url || trimmedUrl,
+        count: entries.length,
+        entries,
+      };
+      result = playlist;
+    } else if (Array.isArray(parsed.formats) && parsed.formats.length > 0) {
+      result = formatSingleMetadata(parsed, trimmedUrl);
+    } else {
+      log.debug('Flat inspect had no formats, fetching full metadata', { url: sanitizeUrl(trimmedUrl) });
+      const fullArgs = ['--dump-single-json', '--no-warnings', '--no-playlist', ...extraArgs, trimmedUrl];
+      log.debug('Spawning yt-dlp inspect (full)', { bin: ytDlpPath, args: sanitizeArgs(fullArgs) });
+      const fullResult = await execFileAsync(ytDlpPath, fullArgs, {
+        maxBuffer: 25 * 1024 * 1024,
+        timeout: 60000,
+      });
+      result = formatSingleMetadata(JSON.parse(fullResult.stdout) as RawYtDlpInfo, trimmedUrl);
+    }
+
+    inspectCache.set(cacheKey, result);
+    log.info('Inspect succeeded', {
+      url: sanitizeUrl(trimmedUrl),
+      durationMs: Date.now() - startedAt,
+      isPlaylist: result.isPlaylist,
+      extractor: result.extractor,
+      formats: result.isPlaylist ? undefined : result.formats.length,
+      entries: result.isPlaylist ? result.count : undefined,
+      subtitles: result.isPlaylist ? undefined : result.subtitleOptions.length,
+    });
+    return { ...result, cached: false };
+  } catch (err) {
+    log.error('Inspect yt-dlp failed', {
+      url: sanitizeUrl(trimmedUrl),
+      durationMs: Date.now() - startedAt,
+      err: serializeError(err),
+    });
+    throw err;
   }
-
-  inspectCache.set(cacheKey, result);
-  return { ...result, cached: false };
 }
 
 async function readVersion(binPath: string | null, flag: string): Promise<string | null> {

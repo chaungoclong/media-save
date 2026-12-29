@@ -13,6 +13,7 @@
     "test:coverage": "pnpm build:test && node --test --experimental-test-coverage dist/test/*.test.js"
   },
   "dependencies": {
+    "@mediasave/logger": "workspace:*",
     "hono": "^4.7.0"
   }
 }

@@ -10,6 +10,8 @@ binding = "ASSETS"
 # Địa chỉ HTTPS của Media Engine (Docker VPS / Railway / Fly.io / Cloudflare Tunnel)
 # Ví dụ: "https://engine.example.com"
 MEDIA_ENGINE_URL = ""
+LOG_LEVEL = "info"
+# LOG_FORMAT = "json"
 
 # Bỏ comment nếu muốn bật cache metadata /api/inspect trên Cloudflare KV
 # [[kv_namespaces]]

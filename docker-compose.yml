@@ -20,6 +20,8 @@ services:
       - MAX_HISTORY_JOBS=${MAX_HISTORY_JOBS:-30}
       - PROXY_URL=${PROXY_URL:-}
       - COOKIES_FILE=${COOKIES_FILE:-/app/data/cookies.txt}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - LOG_FORMAT=${LOG_FORMAT:-}
     volumes:
       - ./downloads:/app/downloads
       - ./data:/app/data
@@ -37,3 +39,5 @@ services:
     environment:
       - MEDIA_ENGINE_URL=http://engine:3456
       - MEDIA_ENGINE_TOKEN=${MEDIA_ENGINE_TOKEN:-}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - LOG_FORMAT=${LOG_FORMAT:-}

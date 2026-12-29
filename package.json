@@ -7,8 +7,8 @@
   "description": "Hybrid Cloudflare Workers Gateway + Docker Media Engine monorepo powered by Hono, yt-dlp, and ffmpeg",
   "scripts": {
     "build": "pnpm -r build",
-    "build:engine": "pnpm --filter @mediasave/engine build",
-    "typecheck": "pnpm -r typecheck",
+    "build:engine": "pnpm --filter @mediasave/engine... build",
+    "typecheck": "pnpm --filter @mediasave/logger build && pnpm -r typecheck",
     "setup": "pnpm --filter @mediasave/engine setup",
     "start": "pnpm --filter @mediasave/engine start",
     "dev": "pnpm --filter @mediasave/engine dev",
@@ -19,8 +19,8 @@
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "pnpm -r test",
-    "test:coverage": "pnpm -r test:coverage",
+    "test": "pnpm --filter @mediasave/logger build && pnpm -r test",
+    "test:coverage": "pnpm --filter @mediasave/logger build && pnpm -r test:coverage",
     "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test"
   },
   "devDependencies": {
